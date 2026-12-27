@@ -45,7 +45,7 @@ Linux 服务器沿用现有 SSH、VNC 和 SFTP，不需改用 RDP，也无需对
 
 ## GitHub Actions 构建与发布
 
-工作流位于 `.github/workflows/release.yml`。在 Actions → Build and release → Run workflow 选择分支，只生成供测试下载的构建产物，不发布。推送 `v主版本.次版本.修订号` 标签会触发正式发布，例如 `git push origin v0.3.0`。标签须与 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 一致。
+工作流位于 `.github/workflows/release.yml`。在 Actions → Build and release → Run workflow 选择分支，只生成供测试下载的构建产物，不发布。推送 `v主版本.次版本.修订号` 标签会触发正式发布，例如 `git push origin v0.3.1`。标签须与 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 一致。
 
 Windows MSVC 与 Apple 芯片 macOS 分别在原生 GitHub 托管运行器上编译并测试。两者都成功后，单独的发布任务生成校验文件并创建 Release；不上传本机的预编译包、配置或凭据。发布使用本次工作流的临时 `GITHUB_TOKEN`，无需配置个人令牌。已有 Release 不会被自动覆盖。
 
