@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主机列表及独立桌面窗口",
+  "windows": [
+    "main",
+    "desktop-*"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-start-dragging",
+    "dialog:allow-open"
+  ]
+}

@@ -1,0 +1,137 @@
+name: Build and release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundle: nsis
+          - platform: macOS-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            bundle: app
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
+      CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
+      TARGET: ${{ matrix.target }}
+      BUNDLE: ${{ matrix.bundle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check version and release tag
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { strict as assert } from 'node:assert';
+          const read = path => readFileSync(path, 'utf8');
+          const { version } = JSON.parse(read('package.json'));
+          assert.match(version, /^\d+\.\d+\.\d+$/);
+          assert.equal(JSON.parse(read('package-lock.json')).packages[''].version, version);
+          assert.equal(JSON.parse(read('src-tauri/tauri.conf.json')).version, version);
+          assert.equal(read('src-tauri/Cargo.toml').match(/^version = "([^"]+)"/m)?.[1], version);
+          if (process.env.GITHUB_REF_TYPE === 'tag') assert.equal(process.env.GITHUB_REF_NAME, `v${version}`);
+          JS
+      - name: Prepare native tools and locked dependencies
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustc -Vv
+          npm ci --no-audit --no-fund
+      - name: Build native application and run Rust tests
+        shell: bash
+        run: |
+          npm run tauri -- build --ci --target "$TARGET" --bundles "$BUNDLE" -- --locked
+          cargo test --manifest-path src-tauri/Cargo.toml --release --target "$TARGET" --lib --features tauri/custom-protocol --locked
+          git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
+      - name: Collect Windows installer and portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "src-tauri/target/$env:TARGET/release"
+          $installers = @(Get-ChildItem "$dir/bundle/nsis" -Filter '*.exe' -File)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
+          New-Item -ItemType Directory -Path packages, portable | Out-Null
+          Copy-Item -LiteralPath $installers[0].FullName -Destination 'packages/VNC-Client-Windows-x64-Setup.exe'
+          Copy-Item "$dir/vnc-client.exe", 'src-tauri/NOTICE.txt' -Destination portable
+          Copy-Item 'scripts/windows-readme.txt' 'portable/README.txt'
+          Compress-Archive -Path 'portable/*' -DestinationPath 'packages/VNC-Client-Windows-x64-Portable.zip'
+      - name: Verify and archive the Apple silicon app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="src-tauri/target/$TARGET/release/bundle/macos/VNC 客户端.app"
+          codesign --verify --deep --strict "$app"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/vnc-client"
+          mkdir packages
+          ditto -c -k --sequesterRsrc --keepParent "$app" packages/VNC-Client-macOS-arm64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.platform }}
+          path: packages/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: packages
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify assets and publish the tagged version
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          assets=(VNC-Client-Windows-x64-Setup.exe VNC-Client-Windows-x64-Portable.zip VNC-Client-macOS-arm64.zip)
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          unzip -tq "${assets[1]}"
+          unzip -tq "${assets[2]}"
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "VNC 客户端 $GITHUB_REF_NAME" \
+            --notes-file - "${assets[@]}" SHA256SUMS.txt <<'NOTES'
+          从 Windows 或 Mac 连接 Linux 远程桌面，支持 SSH 隧道、多窗口和 SFTP 文件传输。
+
+          - **Windows 10/11 x64**：选 `Setup.exe` 安装，或下载 `Portable.zip` 全部解压后启动 `vnc-client.exe`。需要 Microsoft Edge WebView2 Runtime。
+          - **macOS 13+（Apple 芯片）**：下载 `macOS-arm64.zip`，解压后将应用移入「应用程序」。
+          - `SHA256SUMS.txt` 包含以上三个文件的 SHA-256 校验值。
+
+          Windows 版未签名；macOS 版仅有临时签名，未做 Developer ID 签名或公证。请核实来源后使用。
+          NOTES

@@ -1,0 +1,26 @@
+# 依赖与构建产物
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+/*.app/
+/VNC-Client-*.zip
+/packages/
+/portable/
+
+# 仅本机使用的依赖镜像和早期设计记录
+/src-tauri/.cargo/config.toml
+/VNC客户端方案.md
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.keychain-db
+
+# 本机私有配置与聊天记录，含明文凭证，禁止提交
+.mcp.json
+.LLSOAI/
+ZoneCode-log.txt
+*.log
+.DS_Store

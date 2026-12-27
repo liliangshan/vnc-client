@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>用来保存从远端下载的文件，以及上传你选中的文件。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>用来上传你选中的文件，或把下载的文件保存到桌面。</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>用来上传你选中的文件，或把下载的文件保存到文稿。</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>用来连接局域网里的远程主机。</string>
+</dict>
+</plist>
