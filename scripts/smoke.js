@@ -23,6 +23,23 @@ async function smoke(label, fixture, second) {
   const online = async () => {
     await wait('.dot.online');
     await wait('.surface canvas', (el) => el.width > 500);
+    if (query('.zonecode-poster')) throw Error('Poster still visible over desktop');
+  };
+  const checkPoster = async (parent) => {
+    const poster = await wait(`${parent} .zonecode-poster`);
+    const image = poster.querySelector('img');
+    await image.decode();
+    const source = new URL(image.src);
+    if (
+      poster.href !== 'https://code.hlwidc.com/' ||
+      image.clientWidth === 0 ||
+      image.naturalWidth !== 1600 ||
+      image.naturalHeight !== 800 ||
+      source.host !== location.host ||
+      source.protocol !== location.protocol
+    ) {
+      throw Error('Unexpected ZoneCode poster or destination');
+    }
   };
   const ssh = () => query('.editor input[name=sshPassword]');
   const desktop = () => query('.editor input[name=vncPassword]');
@@ -31,8 +48,9 @@ async function smoke(label, fixture, second) {
     type(query('input[placeholder="IP 地址或域名"]'), '127.0.0.1');
     type(query('input[placeholder="Linux 用户名"]'), 'tester');
     const ports = document.querySelectorAll('input[type=number]');
+    if (ports[0].value !== '22' || ports[1].value !== '5901')
+      throw Error('Unexpected new host SSH or VNC port');
     type(ports[0], server.port);
-    type(ports[1], '5901');
     if (ssh()?.type !== 'password' || desktop()?.type !== 'password')
       throw Error('Missing login inputs');
     type(ssh(), server.ssh);
@@ -42,12 +60,17 @@ async function smoke(label, fixture, second) {
   }
   async function trust(server) {
     const fp = await wait('dialog code');
+    if (query('.zonecode-poster')) throw Error('Poster visible during authentication');
     if (fp.textContent !== server.fingerprint) throw Error('Unexpected local fixture fingerprint');
     await click('dialog .primary');
     await online();
   }
   try {
     if (label === 'main') {
+      const repo = query('.sidebar footer a.repository');
+      if (!repo || repo.href !== 'https://github.com/liliangshan/vnc-client')
+        throw Error('Missing project repository link');
+      await checkPoster('.sidebar');
       await log('home');
       await sleep(450);
       await add(fixture, '测试桌面 A');
@@ -174,7 +197,9 @@ async function smoke(label, fixture, second) {
     await log('cancellation confirmed');
     await log('interrupt');
     await wait('.dot.busy');
-    await wait('.dot.online');
+    await checkPoster('.connection');
+    await log('connecting');
+    await online();
     await log('only A reconnected');
     await milestone('B closed');
     await click('button[aria-label="显示主机列表"]');

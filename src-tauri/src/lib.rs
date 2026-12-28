@@ -57,6 +57,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::library,
+            commands::open_repository,
+            commands::open_zonecode,
             commands::open_desktop,
             commands::desktop_info,
             commands::focus_window,

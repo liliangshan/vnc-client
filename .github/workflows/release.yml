@@ -78,6 +78,7 @@ jobs:
           New-Item -ItemType Directory -Path packages, portable | Out-Null
           Copy-Item -LiteralPath $installers[0].FullName -Destination 'packages/VNC-Client-Windows-x64-Setup.exe'
           Copy-Item "$dir/vnc-client.exe", 'src-tauri/NOTICE.txt' -Destination portable
+          Copy-Item 'LICENSE' 'portable/LICENSE.txt'
           Copy-Item 'scripts/windows-readme.txt' 'portable/README.txt'
           Compress-Archive -Path 'portable/*' -DestinationPath 'packages/VNC-Client-Windows-x64-Portable.zip'
       - name: Verify and archive the Apple silicon app

@@ -1,7 +1,9 @@
 [package]
 name = "vnc-client"
-version = "0.3.1"
+version = "0.3.2"
 description = "带文件传输的 VNC 客户端"
+license = "MIT"
+repository = "https://github.com/liliangshan/vnc-client"
 edition = "2021"
 rust-version = "1.94"
 # 只选用支持上面这个 Rust 版本的依赖。

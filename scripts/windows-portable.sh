@@ -33,6 +33,7 @@ files = {
     'WebView2Loader.dll': out / 'WebView2Loader.dll',
     'libunwind.dll': tools / 'x86_64-w64-mingw32/bin/libunwind.dll',
     'README.txt': Path('scripts/windows-readme.txt'),
+    'LICENSE.txt': Path('LICENSE'),
     'NOTICE.txt': Path('src-tauri/NOTICE.txt'),
     'licenses/LLVM.txt': tools / 'LICENSE.TXT',
     'licenses/keyring-core.txt': crates['keyring-core'] / 'LICENSE-MIT',

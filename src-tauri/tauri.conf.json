@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VNC 客户端",
   "mainBinaryName": "vnc-client",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "identifier": "com.liliangshan.vnc",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -39,7 +39,11 @@
     "active": true,
     "targets": ["app"],
     "category": "Utility",
-    "resources": ["NOTICE.txt"],
+    "homepage": "https://github.com/liliangshan/vnc-client",
+    "resources": {
+      "../LICENSE": "LICENSE.txt",
+      "NOTICE.txt": "NOTICE.txt"
+    },
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "macOS": {
       "minimumSystemVersion": "13.0",

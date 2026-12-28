@@ -274,6 +274,51 @@ header,
   margin-top: 3px;
   font-weight: 400;
 }
+.sidebar nav {
+  min-height: 62px;
+}
+.zonecode-poster {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  flex: none;
+  aspect-ratio: 2;
+  background: #101b30;
+  border-radius: 10px;
+  color: white;
+  user-select: none;
+  text-decoration: none;
+  outline: 1px solid #859bc43d;
+  outline-offset: -1px;
+}
+.zonecode-poster img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.zonecode-poster span {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 5px;
+  font-size: 10px;
+  line-height: 1.2;
+  border-radius: 5px;
+  background: #0a1228bb;
+  color: #f0f3fb;
+}
+.zonecode-poster:hover,
+.zonecode-poster:focus-visible {
+  outline: 2px solid #ed9357;
+}
+.sidebar .zonecode-poster {
+  width: 100%;
+  margin: 10px 0 12px;
+}
 .open-windows {
   border-top: 1px solid var(--line);
   padding: 11px 0;
@@ -302,8 +347,25 @@ header,
 .sidebar footer {
   color: var(--muted);
   font-size: 12px;
-  padding: 17px 10px;
+  padding: 11px 6px;
   border-top: 1px solid var(--line);
+  white-space: nowrap;
+  gap: 5px;
+}
+.sidebar .repository {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 6px 4px;
+  color: var(--blue);
+  text-decoration: none;
+  border-radius: 5px;
+}
+.sidebar .repository:hover,
+.sidebar .repository:focus-visible {
+  background: var(--hover);
+  text-decoration: underline;
 }
 .details {
   flex: 1;
@@ -551,6 +613,38 @@ code {
   line-height: 1.8;
   user-select: text;
 }
+.connection .zonecode-poster {
+  width: min(720px, 100%, calc((100vh - 260px) * 2));
+  border-radius: 16px;
+  box-shadow: 0 14px 48px #060b1540;
+}
+.connection .zonecode-poster span {
+  right: 12px;
+  bottom: 12px;
+  font-size: 12px;
+  padding: 4px 7px;
+}
+.connection-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.connecting-indicator {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid #41536e;
+  border-top-color: #8abfff;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .connecting-indicator {
+    animation: connecting 0.9s linear infinite;
+  }
+}
+@keyframes connecting {
+  to { transform: rotate(360deg); }
+}
 .connection .actions {
   margin-top: 2px;
 }
@@ -693,6 +787,11 @@ progress {
   margin: 4px 0;
   display: block;
   accent-color: var(--blue);
+}
+@media (max-height: 520px) {
+  .sidebar .zonecode-poster {
+    margin: 4px 0 6px;
+  }
 }
 @media (max-width: 850px) {
   .editor {

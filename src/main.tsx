@@ -44,6 +44,7 @@ function HostManager() {
     <>
       <Library
         hosts={hosts}
+        notify={fail}
         windows={windows}
         selected={hosts.find((h) => h.id === selected) ?? null}
         select={(h) => select(h?.id ?? null)}

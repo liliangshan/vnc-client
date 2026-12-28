@@ -37,7 +37,9 @@ pub fn start(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
                     }),
                 );
             }
-            "home" | "desktop" | "both" => snapshot(&target, dir.join(format!("{step}.tiff"))),
+            "home" | "desktop" | "both" | "connecting" => {
+                snapshot(&target, dir.join(format!("{step}.tiff")))
+            }
             "close_native" => {
                 let _ = target.close();
             }

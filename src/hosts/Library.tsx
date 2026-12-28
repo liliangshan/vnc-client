@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react';
+import { isTauri } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
+import { homepage as repository } from '../../package.json';
 import {
   call,
   labels,
@@ -12,9 +14,10 @@ import {
   type WindowInfo,
 } from '../lib/api';
 import { Icon, Modal } from '../lib/ui';
+import { ZoneCodePoster } from '../lib/ZoneCodePoster';
 import { credentialStore } from '../lib/platform';
 
-const empty = (first: boolean): Host => ({
+const empty = (): Host => ({
   name: '',
   id: '',
   address: '',
@@ -23,7 +26,7 @@ const empty = (first: boolean): Host => ({
   auth: 'password',
   keyPath: '',
   vncAddress: '127.0.0.1',
-  vncPort: first ? 52861 : 5901,
+  vncPort: 5901,
   viewMode: 'fit',
   uploadDir: '',
   saved: { sshPassword: false, vncPassword: false, passphrase: false },
@@ -36,6 +39,7 @@ interface Props {
   select: (host: Host | null) => void;
   start: (host: Host, login?: LoginInput) => Promise<void>;
   refresh: (id?: string) => Promise<void>;
+  notify: (message: string) => void;
 }
 export function Library(props: Props) {
   const { hosts, selected, select, start, windows } = props;
@@ -102,6 +106,7 @@ export function Library(props: Props) {
           )}
           {query && !visible.length && <p className="muted center">没有匹配的主机</p>}
         </nav>
+        <ZoneCodePoster notify={props.notify} />
         {windows.length > 0 && (
           <section className="open-windows">
             <h3>已打开的桌面 · {windows.length}</h3>
@@ -121,7 +126,22 @@ export function Library(props: Props) {
           </section>
         )}
         <footer>
-          <Icon name="shield" /> SSH 加密连接
+          <Icon name="shield" size={15} /> SSH 加密连接
+          <a
+            className="repository"
+            href={repository}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={repository}
+            aria-label="在浏览器中打开 GitHub 仓库"
+            onClick={(event) => {
+              if (!isTauri()) return;
+              event.preventDefault();
+              void call('open_repository').catch((error) => props.notify(message(error)));
+            }}
+          >
+            GitHub <Icon name="external" size={13} />
+          </a>
         </footer>
       </aside>
       <section className="details">
@@ -144,7 +164,7 @@ function Editor({
   select,
   form,
 }: Props & { form: React.RefObject<HTMLFormElement | null> }) {
-  const [host, set] = useState(selected ?? empty(!hosts.length));
+  const [host, set] = useState(() => selected ?? empty());
   const [busy, wait] = useState(false);
   const [error, fail] = useState('');
   const [remove, confirm] = useState(false);

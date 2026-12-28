@@ -10,6 +10,7 @@ const paths = {
   folder: 'M2 7V5a1 1 0 011-1h6l3 3h9a1 1 0 011 1v10a2 2 0 01-2 2H4a2 2 0 01-2-2V7Zm0 3h20',
   file: 'M5 3h9l5 5v13H5zM14 3v6h5M8 13h8m-8 4h6',
   arrow: 'M4 12h16m-7-7 7 7-7 7',
+  external: 'M14 4h6v6M20 4 10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5',
   left: 'M15 5l-7 7 7 7',
   up: 'M5 15l7-7 7 7',
   refresh: 'M20 10a8 8 0 10-1 7m1-13v6h-6',

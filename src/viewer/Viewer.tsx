@@ -11,6 +11,7 @@ import {
   title,
 } from '../lib/api';
 import { Icon, Modal } from '../lib/ui';
+import { ZoneCodePoster } from '../lib/ZoneCodePoster';
 import { credentialStore, isWindows, pasteLabel } from '../lib/platform';
 import { FilePanel } from '../files/FilePanel';
 import { openDesktop, type Challenge, type Screen } from './session';
@@ -99,6 +100,7 @@ export function Viewer({
   const library = () =>
     void call('focus_window', { label: 'main' }).catch((e) => notify(message(e)));
   const { rfb } = screen;
+  const connecting = screen.state === 'busy' && !screen.challenge;
   useEffect(() => {
     const desktop = openDesktop(
       host,
@@ -198,8 +200,17 @@ export function Viewer({
           <div className="surface" ref={surface} />
           {!rfb && (
             <div className="connection">
-              <Icon name={screen.state === 'failed' ? 'warn' : 'monitor'} size={40} />
-              <div>{screen.text}</div>
+              {connecting ? (
+                <ZoneCodePoster notify={notify} />
+              ) : (
+                <Icon name={screen.state === 'failed' ? 'warn' : 'monitor'} size={40} />
+              )}
+              <div className="connection-status" role="status">
+                {connecting && (
+                  <span className="connecting-indicator" aria-hidden="true" />
+                )}
+                {screen.text}
+              </div>
               <div className="actions">
                 <button onClick={close}>关闭窗口</button>
                 {!screen.challenge && screen.state === 'failed' && (

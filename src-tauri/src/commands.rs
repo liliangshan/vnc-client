@@ -261,6 +261,34 @@ fn window_title(label: &str, host: &Host) -> String {
 }
 
 #[tauri::command]
+pub async fn open_repository(window: WebviewWindow) -> Result<()> {
+    require_main(&window)?;
+    open_in_browser(env!("CARGO_PKG_REPOSITORY")).await
+}
+
+#[tauri::command]
+pub async fn open_zonecode() -> Result<()> {
+    open_in_browser("https://code.hlwidc.com/").await
+}
+
+/// 外链仅限编译时确定的地址，不接受页面传入 URL。
+async fn open_in_browser(url: &'static str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(windows)]
+    let opener = "explorer.exe";
+    let status =
+        tokio::task::spawn_blocking(move || std::process::Command::new(opener).arg(url).status())
+            .await
+            .map_err(|e| AppError::other(e.to_string()))?;
+    // Windows 的 explorer 可能将请求交给已有进程后返回非零状态。
+    match status {
+        Ok(code) if cfg!(windows) || code.success() => Ok(()),
+        _ => Err(AppError::other(format!("无法启动浏览器，请手动访问 {url}"))),
+    }
+}
+
+#[tauri::command]
 pub async fn library(
     window: WebviewWindow,
     app: State<'_, App>,

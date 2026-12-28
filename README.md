@@ -1,10 +1,16 @@
 # VNC 客户端 · macOS / Windows → Linux
 
-从 Mac 或 Windows 电脑操作 Linux 远程桌面，并通过 SFTP 上传、下载文件。界面由本机应用提供，远端不需要部署网页。
+在 Mac 或 Windows 上同时连接多台 Linux 桌面。每台主机独立开窗，桌面连接走 SSH 隧道，文件可直接拖入上传，也能通过 SFTP 下载整个文件夹。
+
+[下载安装包](https://github.com/liliangshan/vnc-client/releases/latest) · [GitHub 仓库](https://github.com/liliangshan/vnc-client) · [反馈问题](https://github.com/liliangshan/vnc-client/issues) · [MIT 许可](LICENSE)
+
+> **认识我们 · [www.zhineng.dev](https://www.zhineng.dev/)**
+>
+> 我们做这款客户端，是想把远程桌面和文件传输放在同一个窗口里。如果它也帮你省去了来回切换工具的麻烦，欢迎给项目点个 Star，或到我们的官网看看其他作品。
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/liliangshan/vnc-client/releases/latest) 下载。私有仓库需先登录有权限的 GitHub 账号。
+在 [GitHub Releases](https://github.com/liliangshan/vnc-client/releases/latest) 中按系统选择安装包。
 
 | 系统 | 文件 | 使用方式 |
 | --- | --- | --- |
@@ -19,7 +25,7 @@ Linux 服务器沿用现有 SSH、VNC 和 SFTP，不需改用 RDP，也无需对
 ## 首次连接
 
 1. 打开 `VNC 客户端.app` 或 `vnc-client.exe`，在「新主机」中填写服务器地址、SSH 端口和 Linux 用户名。认证可选密码、私钥文件或本机 SSH Agent。在同一页填写 SSH 密码（或私钥口令）和下方的 VNC 密码。
-2. VNC 地址固定为 **127.0.0.1**，表示从 SSH 服务器自身访问桌面。请填服务器实际的 RFB 端口，不是显示编号。第一台主机预填 52861，其他主机默认 5901。点击「保存并连接」。
+2. VNC 地址固定为 **127.0.0.1**，表示从 SSH 服务器自身访问桌面。新主机默认使用 **5901**（通常对应显示编号 `:1`）。如果服务器使用自定义端口，请填写实际的 RFB 端口，不要填显示编号。已有主机保留原端口。点击「保存并连接」。
 3. 首次连接时，在可信的服务器控制台核对 SSH 主机指纹后再确认。ED25519 指纹可在控制台用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 查看。指纹变更时应用会拒绝连接，不要在未核实前重建主机记录。
 4. 两项密码都填好时无需再分步输入。留空会沿用已保存的密码；没有保存的，连接时只询问需要的那一项。
 
@@ -43,9 +49,19 @@ Linux 服务器沿用现有 SSH、VNC 和 SFTP，不需改用 RDP，也无需对
 - 双向文字同步默认关闭，可从工具栏键盘菜单为当前会话开启；仅在画面获得焦点时工作，macOS 上自动读取受剪贴板隐私设置限制。开启后避免复制敏感内容。
 - 网络断开后桌面最多自动重连五次。服务端需允许 SSH 本地端口转发、SFTP，且 VNC 支持 noVNC 兼容的认证。已验证的组合为 TigerVNC 虚拟桌面 + XFCE + OpenSSH。SSH 和 VNC 桌面最好使用同一 Linux 用户。建议确认 SSH 隧道可用后，让 VNC 只监听回环地址，在防火墙或云安全组关闭其公网入口。
 
+## ZoneCode 海报
+
+主机列表左下角和桌面连接等待页展示 [ZoneCode](https://code.hlwidc.com/) 海报。图片随客户端打包，显示时无需访问网站；点击海报才会用系统浏览器打开官网。输入密码、确认主机指纹和操作远程桌面时，连接页不会显示海报。
+
+## 源码与许可
+
+项目仓库：[github.com/liliangshan/vnc-client](https://github.com/liliangshan/vnc-client)。在客户端的主机列表左下角点击 **GitHub**，也可以用系统浏览器打开仓库。
+
+项目自有代码采用 [MIT 许可证](LICENSE)，允许使用、修改和商用，分发时须保留版权及许可声明。第三方组件仍适用各自的许可证。例如 [noVNC 1.7.0](https://github.com/novnc/noVNC/tree/v1.7.0) 的核心代码采用 MPL-2.0，详见 [第三方声明](src-tauri/NOTICE.txt)。
+
 ## GitHub Actions 构建与发布
 
-工作流位于 `.github/workflows/release.yml`。在 Actions → Build and release → Run workflow 选择分支，只生成供测试下载的构建产物，不发布。推送 `v主版本.次版本.修订号` 标签会触发正式发布，例如 `git push origin v0.3.1`。标签须与 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 一致。
+工作流位于 `.github/workflows/release.yml`。在 Actions → Build and release → Run workflow 选择分支，只生成供测试下载的构建产物，不发布。推送 `v主版本.次版本.修订号` 标签会触发正式发布，例如 `git push origin v0.3.2`。标签须与 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 一致。
 
 Windows MSVC 与 Apple 芯片 macOS 分别在原生 GitHub 托管运行器上编译并测试。两者都成功后，单独的发布任务生成校验文件并创建 Release；不上传本机的预编译包、配置或凭据。发布使用本次工作流的临时 `GITHUB_TOKEN`，无需配置个人令牌。已有 Release 不会被自动覆盖。
 
