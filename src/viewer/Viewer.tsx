@@ -5,76 +5,18 @@ import {
   type Host,
   type LoginInput,
   type ViewMode,
-  labels,
   message,
   modes,
   title,
 } from '../lib/api';
 import { Icon, Modal } from '../lib/ui';
 import { ZoneCodePoster } from '../lib/ZoneCodePoster';
-import { credentialStore, isWindows, pasteLabel } from '../lib/platform';
+import { isWindows, pasteLabel } from '../lib/platform';
 import { FilePanel } from '../files/FilePanel';
-import { openDesktop, type Challenge, type Screen } from './session';
+import { useFileDrops, type DropTarget } from '../files/drop';
+import { Authenticate } from '../lib/Authenticate';
+import { openDesktop, type Screen } from './session';
 import { bindInput } from './input';
-
-function Authenticate({
-  host,
-  challenge,
-  cancel,
-}: {
-  host: Host;
-  challenge: Challenge;
-  cancel: () => void;
-}) {
-  const { failure, answer } = challenge;
-  const key = failure.hostKey;
-  const label = failure.secret ? labels[failure.secret] : '确认主机身份';
-  return (
-    <Modal title={label} cancel={cancel}>
-      <p className="mono">
-        {host.username}@{host.address}:{host.port}
-      </p>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          const data = new FormData(e.currentTarget);
-          answer({ value: String(data.get('secret') ?? ''), remember: data.has('remember') });
-        }}
-      >
-        {key ? (
-          <>
-            <p>
-              首次连接，请通过可信渠道核对服务器的 {key.algorithm} 指纹。确认后会保存在本机。
-            </p>
-            <code>{key.fingerprint}</code>
-          </>
-        ) : (
-          <>
-            <p>{failure.message}</p>
-            <input
-              className="wide"
-              name="secret"
-              type="password"
-              autoComplete="off"
-              required
-              aria-label={label}
-            />
-            <label className="checkbox">
-              <input type="checkbox" name="remember" defaultChecked={challenge.remember} /> 将
-              {label}存入 {credentialStore}
-            </label>
-          </>
-        )}
-        <div className="actions">
-          <button type="button" onClick={cancel}>
-            取消
-          </button>
-          <button className="primary">{key ? '信任并继续' : '连接'}</button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
 
 export function Viewer({
   host,
@@ -85,6 +27,8 @@ export function Viewer({
   pending: React.RefObject<LoginInput | undefined>;
   leave: () => void;
 }) {
+  const drop = useRef<DropTarget>(null);
+  useFileDrops(drop);
   const surface = useRef<HTMLDivElement>(null);
   const session = useRef<ReturnType<typeof openDesktop> | null>(null);
   const input = useRef<ReturnType<typeof bindInput> | null>(null);
@@ -223,7 +167,7 @@ export function Viewer({
           )}
         </div>
         {connected && (
-          <FilePanel visible={panel} toggle={toggle} count={setCount} notify={notify} />
+          <FilePanel drop={drop} visible={panel} toggle={toggle} count={setCount} notify={notify} />
         )}
       </div>
       {warning && (

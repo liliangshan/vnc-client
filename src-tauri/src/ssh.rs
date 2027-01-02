@@ -22,7 +22,7 @@ use tokio::{net::TcpStream, time::timeout};
 use crate::{
     error::{AppError, ErrorKind, HostKeyInfo, Result, SecretField},
     hosts::{AuthMethod, Host, KnownHosts},
-    secrets::HostSecrets,
+    secrets::SshCredentials,
 };
 
 pub type Handle = client::Handle<Verifier>;
@@ -59,6 +59,8 @@ impl client::Handler for Verifier {
 pub enum Purpose {
     /// 画面和键鼠，断线要尽快发现。
     Screen,
+    /// 交互式会话，空闲时依靠 SSH 保活检测断线。
+    Terminal,
     /// 传文件。上行很慢时，一批数据可能要发很久，不能误判成断线。
     Files,
 }
@@ -66,10 +68,11 @@ pub enum Purpose {
 /// 建立一条已登录的 SSH 连接。
 pub async fn connect(
     host: &Host,
-    secrets: &HostSecrets,
+    secrets: &SshCredentials,
     known: &KnownHosts,
     purpose: Purpose,
 ) -> Result<Handle> {
+    host.validate_ssh()?;
     let trusted = known
         .get()?
         .get(&host.endpoint())
@@ -135,10 +138,11 @@ fn config(trusted: Option<&PublicKey>, purpose: Purpose) -> client::Config {
     config.keepalive_interval = Some(Duration::from_secs(10));
     config.keepalive_max = 2;
     // 断网时发送缓冲区写满后，保活检测也会跟着停住，需要这一项兜底。
-    config.inactivity_timeout = Some(Duration::from_secs(match purpose {
-        Purpose::Screen => 35,
-        Purpose::Files => 120,
-    }));
+    config.inactivity_timeout = match purpose {
+        Purpose::Screen => Some(Duration::from_secs(35)),
+        Purpose::Files => Some(Duration::from_secs(120)),
+        Purpose::Terminal => None,
+    };
     config
 }
 
@@ -168,10 +172,10 @@ fn host_key_error(presented: Option<PublicKey>, trusted: Option<PublicKey>) -> A
     }
 }
 
-async fn authenticate(handle: &mut Handle, host: &Host, secrets: &HostSecrets) -> Result<()> {
-    match host.auth {
-        AuthMethod::Password => {
-            let Some(password) = &secrets.ssh_password else {
+async fn authenticate(handle: &mut Handle, host: &Host, secrets: &SshCredentials) -> Result<()> {
+    match (host.auth, secrets) {
+        (AuthMethod::Password, SshCredentials::Password(password)) => {
+            let Some(password) = password else {
                 return Err(AppError::needs_secret(
                     SecretField::SshPassword,
                     "请输入 SSH 密码",
@@ -179,8 +183,11 @@ async fn authenticate(handle: &mut Handle, host: &Host, secrets: &HostSecrets) -
             };
             with_password(handle, &host.username, password).await
         }
-        AuthMethod::Key => with_key(handle, host, secrets.passphrase.clone()).await,
-        AuthMethod::Agent => with_agent(handle, &host.username).await,
+        (AuthMethod::Key, SshCredentials::Key(passphrase)) => {
+            with_key(handle, host, passphrase.clone()).await
+        }
+        (AuthMethod::Agent, SshCredentials::Agent) => with_agent(handle, &host.username).await,
+        _ => Err(AppError::other("凭据与 SSH 认证方式不匹配")),
     }
 }
 

@@ -3,17 +3,20 @@ mod commands;
 #[cfg(all(feature = "e2e", target_os = "macos"))]
 mod e2e;
 mod error;
+mod files;
 mod hosts;
+mod lifecycle;
 #[cfg(target_os = "macos")]
 mod menu;
 mod secrets;
 mod sftp;
 mod ssh;
+mod terminal;
 mod transfer;
 mod tunnel;
 
-use tauri::{AppHandle, Manager, RunEvent, Window, WindowEvent};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use lifecycle::{request_quit, Scope};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
@@ -33,22 +36,24 @@ pub fn run() {
             match event {
                 WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                     // 关闭主机管理器不影响已打开的桌面；仍可从菜单或 Dock 找回。
-                    if state.has_desktops() {
+                    if state.has_sessions() {
                         api.prevent_close();
                         let _ = window.hide();
                     }
                 }
                 WindowEvent::CloseRequested { api, .. } => {
-                    let count = state.active_transfers(Some(window.label()));
-                    if count > 0 {
-                        api.prevent_close();
-                        confirm_close(window, count);
-                    }
+                    api.prevent_close();
+                    lifecycle::close_window(window);
                 }
                 WindowEvent::Destroyed if window.label() != "main" => {
                     state.drop_desktop(window.label());
+                    state.drop_file_window(window.label());
+                    state.terminals.remove(window.label());
+                    state
+                        .lifecycle
+                        .release(&Scope::Window(window.label().into()));
                     commands::refresh_library(window.app_handle());
-                    if !state.has_desktops() {
+                    if !state.has_sessions() {
                         let _ = focus(window.app_handle(), "main");
                     }
                 }
@@ -60,10 +65,29 @@ pub fn run() {
             commands::open_repository,
             commands::open_zonecode,
             commands::open_desktop,
+            commands::file_window::open_files,
+            commands::file_window::files_info,
+            commands::file_window::files_connect,
+            commands::file_window::close_files,
+            terminal::commands::open_terminal,
+            terminal::commands::terminal_info,
+            terminal::preferences::terminal_preferences,
+            terminal::preferences::change_terminal_preferences,
+            terminal::commands::terminal_hosts,
+            terminal::commands::terminal_new_tab,
+            terminal::commands::terminal_activate,
+            terminal::commands::terminal_connect,
+            terminal::commands::terminal_answer,
+            terminal::commands::terminal_write,
+            terminal::commands::terminal_ack,
+            terminal::commands::terminal_resize,
+            terminal::commands::terminal_disconnect,
+            terminal::commands::terminal_close_tab,
             commands::desktop_info,
             commands::focus_window,
             commands::close_desktop,
             commands::save_host,
+            commands::save_ssh_host,
             commands::delete_host,
             commands::trust_host_key,
             commands::connect,
@@ -91,7 +115,9 @@ pub fn run() {
         }
         RunEvent::ExitRequested {
             code: None, api, ..
-        } if app.state::<commands::App>().active_transfers(None) > 0 => {
+        } if app.state::<commands::App>().has_sessions()
+            || !app.state::<commands::App>().lifecycle.tasks.is_empty() =>
+        {
             api.prevent_exit();
             request_quit(app);
         }
@@ -109,46 +135,4 @@ fn focus(app: &AppHandle, label: &str) -> tauri::Result<()> {
         window.set_focus()?;
     }
     Ok(())
-}
-
-/// 单窗口关闭只提示本窗口的传输；退出应用则汇总所有传输。
-fn confirm_close(window: &Window, count: usize) {
-    let target = window.clone();
-    window
-        .dialog()
-        .message(format!("此窗口还有 {count} 项没传完，断开后会中断。"))
-        .title("断开此桌面？")
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "断开".into(),
-            "继续传输".into(),
-        ))
-        .parent(window)
-        .show(move |yes| {
-            if yes {
-                let _ = target.destroy();
-            }
-        });
-}
-
-fn request_quit(app: &AppHandle) {
-    let count = app.state::<commands::App>().active_transfers(None);
-    if count == 0 {
-        app.exit(0);
-        return;
-    }
-    let target = app.clone();
-    app.dialog()
-        .message(format!("所有窗口共 {count} 项没传完，退出后会中断。"))
-        .title("退出 VNC 客户端？")
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "退出".into(),
-            "继续传输".into(),
-        ))
-        .show(move |yes| {
-            if yes {
-                target.exit(0);
-            }
-        });
 }

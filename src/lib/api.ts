@@ -15,6 +15,7 @@ export interface Host {
   username: string;
   auth: 'password' | 'agent' | 'key';
   keyPath: string;
+  vncEnabled: boolean;
   vncAddress: string;
   vncPort: number;
   uploadDir: string;
@@ -25,9 +26,19 @@ export interface Failure {
   kind: string;
   message: string;
   secret?: Secret;
-  hostKey?: { algorithm: string; fingerprint: string; key: string; previous: string | null };
+  hostKey?: { algorithm: string; fingerprint: string; previous: string | null };
 }
+export const changedHostKeyMessage = (f: Failure) =>
+  `${f.message}。请先联系管理员核实。\n当前：${f.hostKey?.fingerprint}\n原来：${f.hostKey?.previous}`;
+export const sessionStates: Record<string, string> = {
+  opening: '正在打开', connecting: '连接中', startingShell: '启动中', challenge: '待验证',
+  online: '已连接', exited: '已退出', stopped: '已断开', disconnected: '连接中断', failed: '失败',
+};
 export interface WindowInfo {
+  kind: 'terminal' | 'desktop' | 'files';
+  transfers: number;
+  tabId: string | null;
+  state: string;
   label: string;
   title: string;
 }
@@ -51,6 +62,7 @@ export interface Listing {
 }
 export type Direction = 'upload' | 'download';
 export interface Progress {
+  tabId?: string;
   id: number;
   direction: Direction;
   name: string;

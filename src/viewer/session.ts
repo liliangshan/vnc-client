@@ -2,6 +2,7 @@ import RFB from '@novnc/novnc';
 import {
   call,
   message,
+  changedHostKeyMessage,
   type Connection,
   type Failure,
   type Host,
@@ -9,8 +10,8 @@ import {
   type Secret,
 } from '../lib/api';
 
-type Answer = { value: string; remember: boolean };
-export type Challenge = { failure: Failure; remember: boolean; answer: (answer: Answer) => void };
+import type { Answer, Challenge } from '../lib/Authenticate';
+
 export type Screen = {
   state: 'busy' | 'online' | 'failed';
   text: string;
@@ -28,6 +29,7 @@ export function openDesktop(
   login?: LoginInput,
 ) {
   const remember = login?.remember ?? true;
+  const choices: Record<Secret, boolean> = { sshPassword: remember, passphrase: remember, vncPassword: remember };
   const sshField =
     host.auth === 'password' ? 'sshPassword' : host.auth === 'key' ? 'passphrase' : null;
   let pendingVnc = login?.values.vncPassword;
@@ -71,10 +73,11 @@ export function openDesktop(
         text: '等待确认',
         challenge: {
           failure,
-          remember,
+          remember: failure.secret ? choices[failure.secret] : remember,
           answer: (a) => {
             if (!current() || answered) return;
             answered = true;
+            if (failure.secret) choices[failure.secret] = a.remember;
             status('正在验证…');
             submit(a);
           },
@@ -91,17 +94,14 @@ export function openDesktop(
       if (f.kind === 'hostKeyUnknown' && f.hostKey) {
         return ask(f, async () => {
           try {
-            await call('trust_host_key', { key: f.hostKey!.key });
+            await call('trust_host_key', { fingerprint: f.hostKey!.fingerprint });
             if (current()) void begin(secret);
           } catch (e) {
             if (current()) stop(message(e));
           }
         });
       }
-      if (f.kind === 'hostKeyChanged')
-        return stop(
-          `${f.message}。请先联系管理员核实。\n当前：${f.hostKey?.fingerprint}\n原来：${f.hostKey?.previous}`,
-        );
+      if (f.kind === 'hostKeyChanged') return stop(changedHostKeyMessage(f));
       if (f.secret) return ask(f, (a) => void begin({ ...a, field: f.secret! }));
       if (f.kind === 'network' && !secret) return reconnect(message(f));
       return stop(message(err));

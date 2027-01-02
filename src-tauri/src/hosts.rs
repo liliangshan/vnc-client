@@ -52,6 +52,9 @@ pub struct Host {
     pub auth: AuthMethod,
     #[serde(default)]
     pub key_path: String,
+    /// 旧配置没有开关，继续使用原来的桌面入口。开关不是连接身份的一部分。
+    #[serde(default = "vnc_default")]
+    pub vnc_enabled: bool,
     /// 从远端看到的 VNC 地址，通常是 127.0.0.1。
     pub vnc_address: String,
     pub vnc_port: u16,
@@ -64,24 +67,136 @@ pub struct Host {
     pub saved: SavedSecrets,
 }
 
+fn vnc_default() -> bool {
+    true
+}
+
+/// 纯 SSH 保存只接受 SSH 字段和桌面开关。桌面参数、凭据及保存标记均由后端保留。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SshHostInput {
+    #[serde(default)]
+    pub id: String,
+    name: Option<String>,
+    address: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+    auth: Option<AuthMethod>,
+    key_path: Option<String>,
+    vnc_enabled: Option<bool>,
+}
+
+impl SshHostInput {
+    pub fn merge(self, old: Option<&Host>) -> Result<Host> {
+        let mut host = old.cloned().unwrap_or_else(|| Host {
+            id: String::new(),
+            name: String::new(),
+            address: String::new(),
+            port: 22,
+            username: String::new(),
+            auth: AuthMethod::Password,
+            key_path: String::new(),
+            vnc_enabled: vnc_default(),
+            vnc_address: "127.0.0.1".into(),
+            vnc_port: 5901,
+            upload_dir: String::new(),
+            view_mode: ViewMode::Fit,
+            saved: SavedSecrets::default(),
+        });
+        if let Some(name) = self.name {
+            host.name = name;
+        }
+        if let Some(address) = self.address {
+            host.address = address;
+        }
+        if let Some(port) = self.port {
+            host.port = port;
+        }
+        if let Some(username) = self.username {
+            host.username = username;
+        }
+        if let Some(auth) = self.auth {
+            host.auth = auth;
+        }
+        if let Some(path) = self.key_path {
+            host.key_path = path;
+        }
+        if let Some(enabled) = self.vnc_enabled {
+            host.vnc_enabled = enabled;
+        }
+        host.normalize_ssh();
+        host.validate_ssh()?;
+        Ok(host)
+    }
+}
+
 impl Host {
     pub fn endpoint(&self) -> String {
         endpoint(&self.address, self.port)
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn normalize_ssh(&mut self) {
+        for text in [
+            &mut self.name,
+            &mut self.address,
+            &mut self.username,
+            &mut self.key_path,
+        ] {
+            *text = text.trim().to_owned();
+        }
+    }
+
+    pub fn connection_changed(&self, old: &Host) -> bool {
+        self.endpoint() != old.endpoint()
+            || self.username != old.username
+            || self.auth != old.auth
+            || self.key_path != old.key_path
+            || self.vnc_port != old.vnc_port
+            || self.vnc_address != old.vnc_address
+    }
+
+    pub fn validate_ssh(&self) -> Result<()> {
         let missing = |what: &str| Err(AppError::other(format!("请填写{what}")));
-        if self.address.is_empty() {
+        if self.address.trim().is_empty() {
             return missing("主机地址");
         }
-        if self.username.is_empty() {
+        if self.username.trim().is_empty() {
             return missing("用户名");
         }
-        if self.port == 0 || self.vnc_port == 0 {
+        if self.port == 0 {
             return Err(AppError::other("端口必须是 1–65535 之间的数字"));
         }
-        if self.auth == AuthMethod::Key && self.key_path.is_empty() {
+        if self.auth == AuthMethod::Key && self.key_path.trim().is_empty() {
             return missing("密钥文件");
+        }
+        Ok(())
+    }
+
+    pub fn prepare_save(&mut self, old: Option<&Host>) -> Result<()> {
+        self.normalize_ssh();
+        if !self.vnc_enabled {
+            // Hidden fields cannot change the saved desktop endpoint or invalidate its password.
+            self.vnc_address = old.map_or_else(|| "127.0.0.1".into(), |h| h.vnc_address.clone());
+            self.vnc_port = old.map_or(5901, |h| h.vnc_port);
+            self.view_mode = old.map(|h| h.view_mode).unwrap_or_default();
+            self.upload_dir = old.map(|h| h.upload_dir.clone()).unwrap_or_default();
+            return self.validate_ssh();
+        }
+        self.vnc_address = self.vnc_address.trim().to_owned();
+        self.upload_dir = self.upload_dir.trim().to_owned();
+        if self.vnc_address.is_empty() {
+            self.vnc_address = "127.0.0.1".into();
+        }
+        self.validate_desktop()
+    }
+
+    pub fn validate_desktop(&self) -> Result<()> {
+        if !self.vnc_enabled {
+            return Err(AppError::other("此主机未开启 VNC 远程桌面，请先开启并保存"));
+        }
+        self.validate_ssh()?;
+        if self.vnc_port == 0 {
+            return Err(AppError::other("端口必须是 1–65535 之间的数字"));
         }
         if self.vnc_address != "127.0.0.1" {
             return Err(AppError::other("VNC 连接仅支持远端回环地址"));

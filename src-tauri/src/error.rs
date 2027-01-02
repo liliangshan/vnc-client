@@ -35,7 +35,8 @@ pub enum SecretField {
 pub struct HostKeyInfo {
     pub algorithm: String,
     pub fingerprint: String,
-    /// OpenSSH 格式的公钥，用户确认后原样存下来。
+    /// 仅后端保留握手公钥，页面只显示并确认指纹。
+    #[serde(skip)]
     pub key: String,
     /// 上次确认过的指纹，只有指纹变化时才有。
     pub previous: Option<String>,

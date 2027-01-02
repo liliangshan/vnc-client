@@ -4,7 +4,7 @@
 
 use tauri::{
     menu::{Menu, MenuBuilder, MenuEvent, MenuItemBuilder, SubmenuBuilder, WINDOW_SUBMENU_ID},
-    AppHandle, Wry,
+    AppHandle, Manager, WebviewWindow, Wry,
 };
 
 const QUIT: &str = "quit";
@@ -39,9 +39,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let library = MenuItemBuilder::with_id("library", "显示主机列表")
         .accelerator("Cmd+L")
         .build(app)?;
+    let close = MenuItemBuilder::with_id("close-current", "关闭当前标签或窗口")
+        .accelerator("Cmd+W")
+        .build(app)?;
     let window = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "窗口")
         .item(&library)
-        .close_window_with_text("关闭当前窗口")
+        .item(&close)
         .minimize_with_text("最小化")
         .build()?;
     MenuBuilder::new(app)
@@ -49,9 +52,27 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .build()
 }
 
+// Native menu actions are local to this webview, never broadcast on the app event bus.
+pub(crate) fn close_active(win: &WebviewWindow) {
+    if win.label().starts_with("terminal-") {
+        let _ = win.eval("window.dispatchEvent(new Event('terminal-close-active'));void 0");
+    } else {
+        let _ = win.close();
+    }
+}
+
 pub fn on_event(app: &AppHandle, event: MenuEvent) {
     match event.id().as_ref() {
         QUIT => crate::request_quit(app),
+        "close-current" => {
+            if let Some(win) = app
+                .webview_windows()
+                .values()
+                .find(|win| win.is_focused().unwrap_or(false))
+            {
+                close_active(win);
+            }
+        }
         "library" => {
             let _ = crate::focus(app, "main");
         }

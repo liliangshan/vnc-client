@@ -18,14 +18,14 @@ use tokio::{io::AsyncReadExt, time::timeout};
 use crate::{
     error::{AppError, Result},
     hosts::{Host, KnownHosts},
-    secrets::HostSecrets,
+    secrets::SshCredentials,
     ssh::{self, Purpose},
 };
 
 /// 一台主机的文件连接。断开后，下次使用时自动重连。
 pub struct RemoteFiles {
     host: Host,
-    secrets: HostSecrets,
+    secrets: SshCredentials,
     known: Arc<KnownHosts>,
     current: tokio::sync::Mutex<Option<Arc<Connection>>>,
 }
@@ -64,13 +64,21 @@ pub struct Places {
 }
 
 impl RemoteFiles {
-    pub fn new(host: Host, secrets: HostSecrets, known: Arc<KnownHosts>) -> Self {
+    pub fn new(host: Host, secrets: SshCredentials, known: Arc<KnownHosts>) -> Self {
         Self {
             host,
             secrets,
             known,
             current: tokio::sync::Mutex::new(None),
         }
+    }
+
+    // Standalone file windows pass the already authenticated SSH connection.
+    // This RemoteFiles is not published to the registry until SFTP is ready.
+    pub async fn attach(&self, handle: ssh::Handle) -> Result<()> {
+        let connection = Connection::from_handle(handle).await?;
+        *self.current.lock().await = Some(Arc::new(connection));
+        Ok(())
     }
 
     pub async fn connection(&self) -> Result<Arc<Connection>> {
@@ -86,9 +94,10 @@ impl RemoteFiles {
         Ok(connection)
     }
 
-    pub async fn places(&self) -> Result<Places> {
+    pub async fn places(&self, terminal: bool) -> Result<Places> {
         let connection = self.connection().await?;
         let upload_dir = match self.host.upload_dir.as_str() {
+            "" if terminal => connection.home.clone(),
             "" => connection.desktop_dir().await,
             custom => connection.expand(custom),
         };
@@ -104,10 +113,14 @@ impl RemoteFiles {
 }
 
 impl Connection {
-    async fn open(host: &Host, secrets: &HostSecrets, known: &KnownHosts) -> Result<Self> {
+    async fn open(host: &Host, secrets: &SshCredentials, known: &KnownHosts) -> Result<Self> {
         let ssh = ssh::connect(host, secrets, known, Purpose::Files).await?;
+        Self::from_handle(ssh).await
+    }
+
+    async fn from_handle(ssh: ssh::Handle) -> Result<Self> {
         let start = async {
-            let channel = ssh
+            let mut channel = ssh
                 .channel_open_session()
                 .await
                 .map_err(|error| ssh::ssh_error(&error))?;
@@ -115,6 +128,15 @@ impl Connection {
                 .request_subsystem(true, "sftp")
                 .await
                 .map_err(|error| ssh::ssh_error(&error))?;
+            // request_subsystem only queues the request. A refused subsystem may
+            // leave the channel open without ever sending a protocol greeting.
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::Success) => break,
+                    Some(russh::ChannelMsg::WindowAdjusted { .. }) => continue,
+                    _ => return Err(AppError::other("远端没有开启文件传输（SFTP）")),
+                }
+            }
             let config = russh_sftp::client::Config {
                 // 上行带宽小的时候，一个请求可能要排队很久。真正断线由 SSH 保活发现。
                 request_timeout_secs: 60,

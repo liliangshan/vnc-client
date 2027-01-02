@@ -1,0 +1,16 @@
+# 启用应用命令 ACL；窗口权限和 Rust 会话归属检查需同时通过。
+[[permission]]
+identifier = "manage-hosts"
+commands.allow = ["library", "open_repository", "open_zonecode", "open_desktop", "open_terminal", "open_files", "save_host", "save_ssh_host", "delete_host", "focus_window"]
+
+[[permission]]
+identifier = "desktop-session"
+commands.allow = ["desktop_info", "close_desktop", "connect", "trust_host_key", "connection_password", "save_connection_password", "open_zonecode", "focus_window", "remote_places", "list_remote_dir", "create_remote_dir", "downloads_dir", "find_conflicts", "start_transfer", "cancel_transfer", "reveal_file", "clipboard_count", "read_clipboard", "write_clipboard"]
+
+[[permission]]
+identifier = "terminal-session"
+commands.allow = ["terminal_info", "terminal_preferences", "change_terminal_preferences", "terminal_hosts", "terminal_new_tab", "terminal_activate", "terminal_connect", "terminal_answer", "terminal_write", "terminal_ack", "terminal_resize", "terminal_disconnect", "terminal_close_tab", "remote_places", "list_remote_dir", "create_remote_dir", "downloads_dir", "find_conflicts", "start_transfer", "cancel_transfer", "reveal_file", "focus_window", "read_clipboard", "write_clipboard"]
+
+[[permission]]
+identifier = "files-session"
+commands.allow = ["files_info", "files_connect", "close_files", "focus_window", "remote_places", "list_remote_dir", "create_remote_dir", "downloads_dir", "find_conflicts", "start_transfer", "cancel_transfer", "reveal_file"]

@@ -1,15 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { Library } from './hosts/Library';
-import { Viewer } from './viewer/Viewer';
 import { call, message, type Host, type LoginInput, type WindowInfo } from './lib/api';
 import { isWindows } from './lib/platform';
 import './style.css';
 
 if (isWindows) document.documentElement.classList.add('windows');
 
+const Viewer = lazy(() => import('./viewer/Viewer').then(({ Viewer }) => ({ default: Viewer })));
+const FileWindow = lazy(() => import('./files/FileWindow'));
+const TerminalWindow = lazy(() => import('./terminal/TerminalWindow'));
 const webview = isTauri() ? getCurrentWebview() : null;
 
 function HostManager() {
@@ -90,5 +92,9 @@ function Desktop() {
 }
 
 createRoot(document.getElementById('root')!).render(
-  webview?.label.startsWith('desktop-') ? <Desktop /> : <HostManager />,
+  <Suspense fallback={<div className="center">正在打开…</div>}>
+    {webview?.label.startsWith('desktop-') ? <Desktop /> :
+      webview?.label.startsWith('files-') ? <FileWindow /> :
+      webview?.label.startsWith('terminal-') ? <TerminalWindow /> : <HostManager />}
+  </Suspense>,
 );

@@ -9,6 +9,8 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang
 export CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang
 export AR_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-ar
 export TARGET=x86_64-pc-windows-gnullvm
+CARGO_ENCODED_RUSTFLAGS=$(node scripts/build-paths.mjs --value)
+export CARGO_ENCODED_RUSTFLAGS
 npm run build
 (
   cd src-tauri
@@ -16,7 +18,7 @@ npm run build
 )
 # 只打包白名单中的程序、运行库和说明，不从项目或 target 目录递归收集文件。
 python3 -I - <<'PY'
-import json, os, subprocess, zipfile
+import json, os, subprocess, tempfile, zipfile
 from pathlib import Path
 
 target = os.environ['TARGET']
@@ -40,6 +42,19 @@ files = {
     'licenses/windows-native-keyring-store.txt': crates['windows-native-keyring-store'] / 'LICENSE-MIT',
     'licenses/clipboard-win-and-error-code.txt': crates['error-code'] / 'LICENSE',
 }
+# LLVM's prebuilt runtime may include the upstream builder's home in DWARF.
+# Strip debug info on a private copy, never edit the toolchain or WebView2 loader.
+temp = tempfile.TemporaryDirectory(dir=out)
+unwind = Path(temp.name) / 'libunwind.dll'
+subprocess.run(['llvm-strip', '--strip-debug', '-o', unwind, files['libunwind.dll']], check=True)
+def symbols(dll):
+    result = subprocess.check_output(['llvm-readobj', '--coff-exports', '--coff-imports', dll], text=True)
+    return [line for line in result.splitlines() if 'Name:' in line or 'Ordinal:' in line]
+original = symbols(files['libunwind.dll'])
+if not original or original != symbols(unwind):
+    raise SystemExit('Runtime import/export mismatch')
+files['libunwind.dll'] = unwind
+subprocess.run(['node', 'scripts/verify-release.mjs', 'gnullvm', out, unwind], check=True)
 for key, path in files.items():
     if not path.is_file():
         raise SystemExit(f'Missing {path}')
@@ -61,5 +76,6 @@ with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED) as z:
 with zipfile.ZipFile(archive) as z:
     if z.testzip() is not None:
         raise SystemExit('ZIP verification failed')
+temp.cleanup()
 print(archive.resolve())
 PY

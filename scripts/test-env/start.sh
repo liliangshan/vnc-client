@@ -30,7 +30,9 @@ echo 'zh_CN' > /home/tester/.config/user-dirs.locale
 chown -R tester:tester /home/tester/.config
 
 rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
-su - tester -c 'LANG=zh_CN.UTF-8 tigervncserver :1 -localhost yes \
+port=5901
+if [[ ${VNC_TEST_RFB:-} == 5912 ]]; then port=5912; fi
+su - tester -c 'LANG=zh_CN.UTF-8 tigervncserver :1 -rfbport '"$port"' -localhost yes \
   -SecurityTypes VncAuth,TLSVnc -PasswordFile ~/.vnc/passwd \
   -AlwaysShared -geometry 1280x800 -depth 24 -xstartup /usr/bin/startxfce4'
 

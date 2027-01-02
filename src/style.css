@@ -341,6 +341,11 @@ header,
   text-overflow: ellipsis;
   text-align: left;
 }
+.open-windows small {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+}
 .open-windows svg {
   color: var(--blue);
 }
@@ -426,6 +431,42 @@ legend {
   font-weight: 600;
   padding: 0 0 7px 3px;
 }
+.vnc-heading {
+  width: 100%;
+  padding: 0 3px 7px;
+}
+.vnc-heading label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 24px;
+  cursor: pointer;
+}
+.vnc-heading input[role='switch'] {
+  appearance: none;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--muted);
+  cursor: pointer;
+}
+.vnc-heading input[role='switch']::before {
+  content: '';
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px #0003;
+}
+.vnc-heading input[role='switch']:checked { background: var(--blue); }
+.vnc-heading input[role='switch']:checked::before { transform: translateX(14px); }
+.vnc-heading input[role='switch']:focus { box-shadow: none; }
+.vnc-heading input[role='switch']:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.vnc-heading input[role='switch']:disabled { opacity: .55; cursor: default; }
 .group {
   border: 1px solid var(--line);
   background: var(--card);
@@ -827,3 +868,14 @@ progress {
     color: #9dcaff;
   }
 }
+
+.editor > .actions { flex-wrap: wrap; }
+.file-window { display: flex; flex-direction: column; height: 100vh; }
+.file-window .toolbar strong, .file-window .toolbar small {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.file-window .toolbar small { color: var(--muted); }
+.file-window .files { width: 100%; flex: 1; min-height: 0; border: none; padding: 14px 22px; }
+.file-window .files .file-actions button { flex: none; }
+.file-window .center { flex: 1; flex-direction: column; padding: 24px; }
+.file-window [role='alert'] { white-space: pre-wrap; }

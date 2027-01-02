@@ -44,28 +44,24 @@ jobs:
           package-manager-cache: false
       - name: Check version and release tag
         shell: bash
-        run: |
-          node --input-type=module <<'JS'
-          import { readFileSync } from 'node:fs';
-          import { strict as assert } from 'node:assert';
-          const read = path => readFileSync(path, 'utf8');
-          const { version } = JSON.parse(read('package.json'));
-          assert.match(version, /^\d+\.\d+\.\d+$/);
-          assert.equal(JSON.parse(read('package-lock.json')).packages[''].version, version);
-          assert.equal(JSON.parse(read('src-tauri/tauri.conf.json')).version, version);
-          assert.equal(read('src-tauri/Cargo.toml').match(/^version = "([^"]+)"/m)?.[1], version);
-          if (process.env.GITHUB_REF_TYPE === 'tag') assert.equal(process.env.GITHUB_REF_NAME, `v${version}`);
-          JS
+        run: node scripts/verify-release.mjs
       - name: Prepare native tools and locked dependencies
         shell: bash
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target "$TARGET"
           rustc -Vv
           npm ci --no-audit --no-fund
+          node --test scripts/terminal-queue.test.mjs scripts/terminal-shortcuts.test.mjs
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - name: Remap local build paths
+        shell: bash
+        run: |
+          node scripts/build-paths.mjs >> "$GITHUB_ENV"
       - name: Build native application and run Rust tests
         shell: bash
         run: |
           npm run tauri -- build --ci --target "$TARGET" --bundles "$BUNDLE" -- --locked
+          cargo clippy --manifest-path src-tauri/Cargo.toml --release --target "$TARGET" --all-targets --features tauri/custom-protocol --locked -- -D warnings
           cargo test --manifest-path src-tauri/Cargo.toml --release --target "$TARGET" --lib --features tauri/custom-protocol --locked
           git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
       - name: Collect Windows installer and portable ZIP
@@ -80,12 +76,15 @@ jobs:
           Copy-Item "$dir/vnc-client.exe", 'src-tauri/NOTICE.txt' -Destination portable
           Copy-Item 'LICENSE' 'portable/LICENSE.txt'
           Copy-Item 'scripts/windows-readme.txt' 'portable/README.txt'
+          node scripts/verify-release.mjs windows portable
+          if ($LASTEXITCODE -ne 0) { throw 'Portable package inspection failed' }
           Compress-Archive -Path 'portable/*' -DestinationPath 'packages/VNC-Client-Windows-x64-Portable.zip'
       - name: Verify and archive the Apple silicon app
         if: runner.os == 'macOS'
         shell: bash
         run: |
           app="src-tauri/target/$TARGET/release/bundle/macos/VNC 客户端.app"
+          node scripts/verify-release.mjs macos "$app"
           codesign --verify --deep --strict "$app"
           lipo "$app/Contents/MacOS/vnc-client" -verify_arch arm64
           mkdir packages
@@ -102,7 +101,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -128,7 +127,10 @@ jobs:
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "VNC 客户端 $GITHUB_REF_NAME" \
             --notes-file - "${assets[@]}" SHA256SUMS.txt <<'NOTES'
-          从 Windows 或 Mac 连接 Linux 远程桌面，支持 SSH 隧道、多窗口和 SFTP 文件传输。
+          从 Windows 或 Mac 使用多标签 SSH 终端、SSH 隧道内的 Linux 远程桌面和按需 SFTP。纯终端只需 SSH、PTY 和 Shell；无需桌面、端口转发或 SFTP。
+
+          - 先通过可信渠道核对主机指纹。终端断线需手动重连，不恢复旧进程或重放命令。
+          - 拖到终端先确认目的主机和目录，拖到文件面板上传至当前目录。断开 Shell 不取消文件任务。
 
           - **Windows 10/11 x64**：选 `Setup.exe` 安装，或下载 `Portable.zip` 全部解压后启动 `vnc-client.exe`。需要 Microsoft Edge WebView2 Runtime。
           - **macOS 13+（Apple 芯片）**：下载 `macOS-arm64.zip`，解压后将应用移入「应用程序」。

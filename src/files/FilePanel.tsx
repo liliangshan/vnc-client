@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { Channel } from '@tauri-apps/api/core';
-import { getCurrentWebview } from '@tauri-apps/api/webview';
+import type { DropTarget } from './drop';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   call,
@@ -14,6 +14,11 @@ import { Icon, Modal } from '../lib/ui';
 import { isWindows } from '../lib/platform';
 
 interface Props {
+  standalone?: boolean;
+  drop: RefObject<DropTarget | null>;
+  terminal?: { tabId: string; hostId: string; name: string; address: string; username: string; port: number };
+  activeTab?: boolean;
+  awaiting?: (pending: boolean) => void;
   visible: boolean;
   toggle: (open: boolean) => void;
   count: (current: number) => void;
@@ -43,59 +48,86 @@ function bytes(n: number) {
   return (n / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][i];
 }
 
-export function FilePanel({ visible, toggle, count, notify }: Props) {
+export function FilePanel({ drop, standalone = false, terminal, activeTab = true, visible, toggle, count, notify, awaiting }: Props) {
+  // This component belongs to one immutable tab+host pair, not a Shell generation.
+  const tabId = terminal?.tabId;
+  const remote = <T,>(command: string, args: Record<string, unknown> = {}) =>
+    call<T>(command, tabId ? { ...args, tabId } : args);
   const [listing, setListing] = useState<Listing>();
   const [path, edit] = useState('');
   const [error, fail] = useState('');
   const [busy, load] = useState(false);
   const [hidden, showHidden] = useState(false);
-  const [create, creating] = useState(false);
+  const [create, creating] = useState('');
   const [drag, highlight] = useState('');
   const [batch, choose] = useState<Batch>();
+  const [destination, confirm] = useState<{ sources: string[]; targetDir: string }>();
   const [tasks, report] = useState<Progress[]>([]);
   const dir = useRef('');
   const request = useRef(0);
   const pending = useRef(false);
+  const setPending = (value: boolean) => {
+    pending.current = value;
+    awaiting?.(value);
+  };
   const mounted = useRef(true);
   const places = useRef<Places | null>(null);
   const jobs = tasks.filter(active).length;
-  const refreshAfterUpload = useRef(false);
+  // The address bar is editable. Only a matching, successfully loaded listing
+  // can supply a new write target; dir.current is only for navigation/retry.
+  const target = visible && !busy && listing?.path === path ? listing.path : undefined;
+  const refreshAfterUpload = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (jobs === 0 && refreshAfterUpload.current) {
-      refreshAfterUpload.current = false;
-      if (visible && dir.current) void browse(dir.current);
-    }
+    if (jobs !== 0 || refreshAfterUpload.current === undefined) return;
+    // A user navigation started after the upload must win over this deferred refresh.
+    const unchanged = refreshAfterUpload.current === request.current;
+    refreshAfterUpload.current = undefined;
+    if (unchanged && visible && target) void browse(target);
   }, [jobs, tasks]);
   useEffect(() => count(jobs), [jobs, count]);
-  const issue = (e: unknown) => notify(message(e));
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; request.current++; };
+  }, []);
+  const issue = (e: unknown) => {
+    if (!mounted.current) return;
+    if (!terminal) return notify(message(e));
+    if (!standalone) toggle(true);
+    fail(message(e));
+  };
   async function location() {
-    if (!places.current) places.current = await call<Places>('remote_places');
+    if (!places.current) places.current = await remote<Places>('remote_places');
     return places.current;
   }
-  async function browse(to?: string) {
+  async function browse(to?: string | Promise<string>) {
     const key = ++request.current;
     load(true);
     fail('');
     try {
-      const path = to || dir.current || (await location()).uploadDir;
-      const next = await call<Listing>('list_remote_dir', { path });
+      const path = (await to) || dir.current || (terminal || standalone ? '~' : (await location()).uploadDir);
+      if (key !== request.current) return;
+      const next = await remote<Listing>('list_remote_dir', { path });
       if (key !== request.current) return;
       dir.current = next.path;
       setListing(next);
       edit(next.path);
     } catch (e) {
-      if (key === request.current) fail(message(e));
+      if (key !== request.current) return;
+      setListing(undefined);
+      edit(dir.current);
+      fail(message(e) + (dir.current ? '。已恢复上次路径，请刷新或重新打开目录。' : ''));
     } finally {
       if (key === request.current) load(false);
     }
   }
-  useEffect(() => {
+  // Before a reopened panel can receive edits or drops, mark its cached path busy.
+  useLayoutEffect(() => {
     if (visible) void browse();
   }, [visible]);
   async function enqueue(data: Batch, policy: 'skip' | 'keepBoth' | 'overwrite' = 'skip') {
     choose(undefined);
     const conflicts = new Set(data.conflicts.map((c) => c.source));
-    toggle(true);
+    if (!standalone) toggle(true);
     try {
       for (const source of data.sources) {
         if (!mounted.current) break;
@@ -108,80 +140,79 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
           onConflict: existing ? policy : 'fail',
         };
         const channel = new Channel<Progress>((p) => {
-          if (!mounted.current) return;
+          if (!mounted.current || p.tabId !== tabId) return;
           report((list) => [p, ...list.filter((it) => it.id !== p.id)].sort((a, b) => b.id - a.id));
-          if (p.state === 'done' && p.direction === 'upload') refreshAfterUpload.current = true;
-          if (p.error) notify(p.error);
+          if (p.state === 'done' && p.direction === 'upload') refreshAfterUpload.current = request.current;
+          if (p.error && !terminal) notify(p.error);
         });
-        await call('start_transfer', { job, onProgress: channel });
+        await remote('start_transfer', { job, onProgress: channel });
       }
     } catch (e) {
       issue(e);
     } finally {
-      pending.current = false;
+      setPending(false);
     }
   }
-  async function prepare(direction: Direction, sources: string[], target?: string) {
+  function reserve() {
     if (pending.current) {
       notify('请先处理上一批文件');
-      return;
+      return false;
     }
-    pending.current = true;
+    setPending(true);
+    return true;
+  }
+  async function check(direction: Direction, sources: string[], targetDir: string) {
+    if (!mounted.current) return;
+    confirm(undefined);
     try {
-      const targetDir =
-        target ||
-        (direction === 'upload'
-          ? (await location()).uploadDir
-          : await call<string>('downloads_dir'));
-      const conflicts = await call<Conflict[]>('find_conflicts', { direction, sources, targetDir });
+      const conflicts = await remote<Conflict[]>('find_conflicts', { direction, sources, targetDir });
+      if (!mounted.current) return;
       const next = { direction, sources, targetDir, conflicts };
       if (conflicts.length) choose(next);
       else await enqueue(next);
     } catch (e) {
-      pending.current = false;
+      setPending(false);
       issue(e);
     }
   }
-  useEffect(() => {
-    mounted.current = true;
-    const listen = getCurrentWebview().onDragDropEvent(({ payload }) => {
+  async function prepare(direction: Direction, sources: string[], destinationDir?: string) {
+    if (!reserve()) return;
+    if (terminal) toggle(true);
+    try {
+      const targetDir = destinationDir || (direction === 'upload'
+        ? (await location()).uploadDir : await call<string>('downloads_dir'));
       if (!mounted.current) return;
-      if (payload.type === 'leave') {
-        highlight('');
-        return;
-      }
-      // WebView2 给出物理像素，而 WKWebView 给出窗口逻辑坐标。
-      const { x, y } = payload.position;
-      const scale = isWindows ? window.devicePixelRatio : 1;
-      const over =
-        document.elementFromPoint(x / scale, y / scale)?.closest<HTMLElement>('[data-drop]')
-          ?.dataset.drop || '';
-      if (payload.type !== 'drop') {
-        highlight(over);
-        return;
-      }
-      highlight('');
-      if (!payload.paths.length || !over || document.querySelector('dialog[open]')) return;
-      if (over === 'panel' && !dir.current) {
+      if (terminal && !destinationDir && direction === 'upload') confirm({ sources, targetDir });
+      else await check(direction, sources, targetDir);
+    } catch (e) {
+      setPending(false);
+      issue(e);
+    }
+  }
+  useImperativeHandle(drop, () => ({
+    highlight,
+    upload(paths, zone) {
+      if (zone === 'panel' && !target) {
         notify('请先打开远端目录');
         return;
       }
-      void prepare('upload', payload.paths, over === 'panel' ? dir.current : undefined);
-    });
-    return () => {
-      mounted.current = false;
-      void listen.then((off) => off());
-    };
-  }, []);
+      void prepare('upload', paths, zone === 'panel' ? target : undefined);
+    },
+  }));
   async function pick(directory = false) {
+    const targetDir = target;
+    if (!targetDir || !reserve()) return;
     try {
       const paths = await open({
         multiple: true,
         directory,
         title: directory ? '上传文件夹' : '上传文件',
       });
-      if (paths?.length) await prepare('upload', paths, dir.current);
+      if (!mounted.current) return;
+      if (paths?.length) await check('upload', paths, targetDir);
+      else setPending(false);
     } catch (e) {
+      setPending(false);
       issue(e);
     }
   }
@@ -193,16 +224,36 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
         a.name.localeCompare(b.name, 'zh-CN', { numeric: true }),
     );
   const cancelBatch = () => {
-    pending.current = false;
+    setPending(false);
+    confirm(undefined);
     choose(undefined);
   };
-  const blocked = busy || !listing;
+  const blocked = !target;
+  const conflict = batch && (
+    <>
+          <p>
+            {batch.targetDir} 中已有“{batch.conflicts[0].name}”
+            {batch.conflicts.length > 1 ? `等 ${batch.conflicts.length} 项` : ''}
+            。选择覆盖会替换同名文件，合并同名文件夹。
+          </p>
+          <div className="actions">
+            <button onClick={cancelBatch}>取消</button>
+            <button onClick={() => void enqueue(batch)}>跳过</button>
+            <button className="danger" onClick={() => void enqueue(batch, 'overwrite')}>
+              覆盖
+            </button>
+            <button className="primary" onClick={() => void enqueue(batch, 'keepBoth')}>
+              保留两份
+            </button>
+          </div>
+    </>
+  );
   return (
     <>
       {drag === 'screen' && (
         <div className="drop-banner">
           <Icon name="upload" />
-          上传到{places.current?.uploadDir || '默认上传目录'}
+          {terminal ? '松开后确认上传目标' : `上传到${places.current?.uploadDir || '默认上传目录'}`}
         </div>
       )}
       <aside
@@ -211,7 +262,7 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
         data-drop="panel"
       >
         <header>
-          <strong>远端文件</strong>
+          <strong>远端文件{terminal ? ` · ${terminal.name || terminal.address}` : ''}</strong>
           <span className="grow" />
           <button className="plain" title="主目录" onClick={() => void browse('~')}>
             <Icon name="home" />
@@ -219,21 +270,31 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
           <button
             className="plain"
             title="默认上传目录"
-            onClick={() =>
-              void location()
-                .then((p) => browse(p.uploadDir))
-                .catch(issue)
-            }
+            onClick={() => void browse(location().then((p) => p.uploadDir))}
           >
             <Icon name="monitor" />
           </button>
           <button className="plain" title="刷新" onClick={() => void browse()}>
             <Icon name="refresh" />
           </button>
-          <button className="plain" title="关闭文件面板" onClick={() => toggle(false)}>
+          {!standalone && <button className="plain" title="关闭文件面板" onClick={() => toggle(false)}>
             <Icon name="close" />
-          </button>
+          </button>}
         </header>
+        {terminal && (destination || batch) && (
+          <section className="file-confirm" role="dialog" aria-label={destination ? '确认上传目标' : '发现同名文件'}>
+            <b>{destination ? '确认上传目标' : '发现同名文件'}</b>
+            <p>{terminal.name} · {terminal.username}@{terminal.address}:{terminal.port}</p>
+            {destination && <>
+              <p>上传 {destination.sources.length} 项到 <bdi>{destination.targetDir}</bdi>，不会在终端执行。</p>
+              <div className="actions">
+                <button onClick={cancelBatch}>取消</button>
+                <button className="primary" onClick={() => void check('upload', destination.sources, destination.targetDir)}>确认上传</button>
+              </div>
+            </>}
+            {conflict}
+          </section>
+        )}
         <form
           className="address"
           onSubmit={(e) => {
@@ -253,6 +314,7 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
           <input
             aria-label="远端路径"
             value={path}
+            readOnly={busy}
             placeholder="输入路径并回车"
             onChange={(e) => edit(e.target.value)}
             onKeyDown={(e) => {
@@ -268,16 +330,17 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
           <button disabled={blocked} onClick={() => void pick(true)}>
             上传文件夹
           </button>
-          <button disabled={blocked} title="新建文件夹" onClick={() => creating(true)}>
+          <button disabled={blocked} title="新建文件夹" onClick={() => target && creating(target)}>
             <Icon name="newFolder" />
           </button>
         </div>
         {error && <div role="alert">{error}</div>}
         <div className="entries">
           {busy && <p className="muted center">正在读取目录…</p>}
-          {!busy &&
+          {!busy && listing && !target && <p className="muted center">按回车打开目录，或按 Esc 恢复路径</p>}
+          {target &&
             entries.map((e) => {
-              const path = join(listing!.path, e.name);
+              const path = join(target, e.name);
               const download = () => void prepare('download', [path]);
               return (
                 <div className="entry" key={e.name}>
@@ -307,7 +370,7 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
                 </div>
               );
             })}
-          {!busy && listing && !entries.length && (
+          {target && !entries.length && (
             <div className="empty">
               <Icon name="folder" size={32} />
               拖入文件即可上传到此目录
@@ -329,7 +392,7 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
             </header>
             <div className="job-list">
               {tasks.map((p) => (
-                <div key={p.id} className="job">
+                <div key={p.id} className="job" data-job-id={p.id} data-state={p.state}>
                   <div>
                     <Icon name={p.direction} size={16} />
                     <b title={p.result ?? p.name}>{p.name}</b>
@@ -338,7 +401,7 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
                       <button
                         className="plain"
                         title="取消传输"
-                        onClick={() => void call('cancel_transfer', { id: p.id }).catch(issue)}
+                        onClick={() => void remote('cancel_transfer', { id: p.id }).catch(issue)}
                       >
                         <Icon name="close" />
                       </button>
@@ -369,15 +432,15 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
           </section>
         )}
       </aside>
-      {create && (
-        <Modal title="新建文件夹" cancel={() => creating(false)}>
+      {activeTab && create && (
+        <Modal title="新建文件夹" cancel={() => creating('')}>
           <form
             onSubmit={async (e) => {
               e.preventDefault();
               const name = new FormData(e.currentTarget).get('name');
-              creating(false);
+              creating('');
               try {
-                await call('create_remote_dir', { parent: dir.current, name });
+                await remote('create_remote_dir', { parent: create, name });
                 await browse();
               } catch (err) {
                 issue(err);
@@ -386,7 +449,7 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
           >
             <input className="wide" required name="name" placeholder="输入文件夹名称" />
             <div className="actions">
-              <button type="button" onClick={() => creating(false)}>
+              <button type="button" onClick={() => creating('')}>
                 取消
               </button>
               <button className="primary">创建</button>
@@ -394,24 +457,8 @@ export function FilePanel({ visible, toggle, count, notify }: Props) {
           </form>
         </Modal>
       )}
-      {batch && (
-        <Modal title="发现同名文件" cancel={cancelBatch}>
-          <p>
-            {batch.targetDir} 中已有“{batch.conflicts[0].name}”
-            {batch.conflicts.length > 1 ? `等 ${batch.conflicts.length} 项` : ''}
-            。选择覆盖会替换同名文件，合并同名文件夹。
-          </p>
-          <div className="actions">
-            <button onClick={cancelBatch}>取消</button>
-            <button onClick={() => void enqueue(batch)}>跳过</button>
-            <button className="danger" onClick={() => void enqueue(batch, 'overwrite')}>
-              覆盖
-            </button>
-            <button className="primary" onClick={() => void enqueue(batch, 'keepBoth')}>
-              保留两份
-            </button>
-          </div>
-        </Modal>
+      {!terminal && batch && (
+        <Modal title="发现同名文件" cancel={cancelBatch}>{conflict}</Modal>
       )}
     </>
   );

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
@@ -80,6 +80,8 @@ pub enum State {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
     pub id: u64,
     pub direction: Direction,
     pub name: String,
@@ -93,12 +95,17 @@ pub struct Progress {
     pub result: Option<String>,
 }
 
+type Claims = Arc<Mutex<HashSet<(Direction, String)>>>;
+// One local filesystem across all desktop and terminal windows; remote upload
+// reservations remain private to the corresponding queue.
+static DOWNLOADS: LazyLock<Claims> = LazyLock::new(Claims::default);
+
 pub struct Transfers {
     next_id: AtomicU64,
     slots: Semaphore,
     active: Mutex<HashMap<u64, CancellationToken>>,
     /// 正在写入的目标。防止两个同名文件同时写到一处。
-    claimed: Arc<Mutex<HashSet<(Direction, String)>>>,
+    claimed: Claims,
 }
 
 impl Default for Transfers {
@@ -126,7 +133,10 @@ impl Transfers {
             overwrite: job.on_conflict == OnConflict::Overwrite,
             name: source_name(job.direction, &job.source)?,
             cancel: CancellationToken::new(),
-            claimed: self.claimed.clone(),
+            claimed: match job.direction {
+                Direction::Upload => self.claimed.clone(),
+                Direction::Download => DOWNLOADS.clone(),
+            },
             done_bytes: AtomicU64::new(0),
             total_bytes: AtomicU64::new(0),
             done_files: AtomicU64::new(0),
@@ -239,7 +249,7 @@ struct Task {
     direction: Direction,
     name: String,
     cancel: CancellationToken,
-    claimed: Arc<Mutex<HashSet<(Direction, String)>>>,
+    claimed: Claims,
     done_bytes: AtomicU64,
     total_bytes: AtomicU64,
     done_files: AtomicU64,
@@ -273,6 +283,7 @@ struct Tree<File, Dir> {
 impl Task {
     fn send(&self, state: State, error: Option<String>, result: Option<String>) {
         (self.report)(Progress {
+            tab_id: None,
             id: self.id,
             direction: self.direction,
             name: self.name.clone(),
@@ -601,16 +612,41 @@ enum CopyError {
 }
 
 struct Claim {
-    all: Arc<Mutex<HashSet<(Direction, String)>>>,
+    all: Claims,
     key: (Direction, String),
 }
 
 impl Claim {
-    fn new(
-        all: &Arc<Mutex<HashSet<(Direction, String)>>>,
-        key: (Direction, String),
-    ) -> Option<Self> {
-        all.lock().unwrap().insert(key.clone()).then(|| Self {
+    fn new(all: &Claims, mut key: (Direction, String)) -> Option<Self> {
+        if key.0 == Direction::Download {
+            // Treat case and Unicode aliases conservatively on macOS/Windows.
+            let path = Path::new(&key.1);
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                // The enclosing download may not have created its directory yet.
+                let dir = parent
+                    .ancestors()
+                    .find_map(|base| {
+                        let canonical = base.canonicalize().ok()?;
+                        Some(canonical.join(parent.strip_prefix(base).ok()?))
+                    })
+                    .unwrap_or_else(|| parent.to_owned());
+                key.1 = dir
+                    .join(name)
+                    .to_string_lossy()
+                    .nfc()
+                    .collect::<String>()
+                    .to_lowercase();
+            }
+        }
+        let mut claims = all.lock().unwrap();
+        if key.0 == Direction::Download
+            && claims.iter().any(|(_, other)| {
+                Path::new(other).starts_with(&key.1) || Path::new(&key.1).starts_with(other)
+            })
+        {
+            return None;
+        }
+        claims.insert(key.clone()).then(|| Self {
             all: all.clone(),
             key,
         })
@@ -937,6 +973,26 @@ mod tests {
         publish_local(&temp, &old, true).unwrap();
         assert_eq!(fs::read(&old).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn downloads_reserve_across_queues_and_release_on_drop() {
+        let root = std::env::temp_dir();
+        let claim = |name: &str| {
+            Claim::new(
+                &DOWNLOADS,
+                (
+                    Direction::Download,
+                    root.join(name).to_string_lossy().into(),
+                ),
+            )
+        };
+        let first = claim("T5-Café").unwrap();
+        assert!(claim("t5-cafe\u{301}").is_none());
+        assert!(claim("T5-Café/child").is_none());
+        assert!(claim("T5-Café (2)").is_some());
+        drop(first);
+        assert!(claim("T5-Café").is_some());
     }
 
     #[test]

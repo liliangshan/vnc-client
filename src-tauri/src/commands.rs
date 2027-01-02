@@ -9,7 +9,11 @@ use std::{
     },
 };
 
-use russh::keys::PublicKey;
+pub(crate) mod auth;
+pub(crate) mod file_window;
+#[cfg(test)]
+mod tests;
+use auth::{Authenticated, HostKeyChallenge, SecretInput};
 use serde::{Deserialize, Serialize};
 use tauri::{
     ipc::Channel, AppHandle, Emitter, Manager, State, WebviewWindow, WebviewWindowBuilder,
@@ -20,11 +24,14 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     clipboard::{self, Clipboard},
     error::{AppError, Result, SecretField},
-    hosts::{Host, HostList, KnownHosts, SavedSecrets},
-    secrets::{HostSecrets, SecretStore},
+    files::FileContext,
+    hosts::{Host, HostList, JsonFile, KnownHosts, SshHostInput},
+    lifecycle::{Activity, Lifecycle, Scope},
+    secrets::{HostSecrets, SecretStore, SshCredentials},
     sftp::{is_safe_name, join, Listing, Places, RemoteFiles},
-    ssh::{self, Purpose},
-    transfer::{self, Conflict, Direction, Job, Progress, Transfers},
+    ssh::Purpose,
+    terminal::{preferences::Preferences, Registry},
+    transfer::{self, Conflict, Direction, Job, Progress},
     tunnel,
 };
 
@@ -35,9 +42,9 @@ const SERVICE: &str = match cfg!(all(feature = "e2e", target_os = "macos")) {
 
 /// 一次打开的主机。画面断线重连时会话不变，文件传输不受影响。
 struct Session {
-    secrets: HostSecrets,
-    files: Arc<RemoteFiles>,
-    transfers: Arc<Transfers>,
+    credentials: SshCredentials,
+    vnc_password: Option<String>,
+    files: FileContext,
     tunnel: CancellationToken,
 }
 
@@ -52,6 +59,7 @@ pub struct LoginInput {
 struct Desktop {
     host: Host,
     login: Option<LoginInput>,
+    pending_key: Option<HostKeyChallenge>,
     session: Option<Session>,
     lifetime: CancellationToken,
 }
@@ -59,9 +67,6 @@ struct Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.lifetime.cancel();
-        if let Some(session) = &self.session {
-            session.transfers.cancel_all();
-        }
     }
 }
 
@@ -75,18 +80,26 @@ pub struct DesktopInfo {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowInfo {
-    label: String,
-    title: String,
+    pub(crate) label: String,
+    pub(crate) title: String,
+    pub(crate) kind: &'static str,
+    pub(crate) tab_id: Option<String>,
+    pub(crate) state: &'static str,
+    pub(crate) transfers: usize,
 }
 
 pub struct App {
-    hosts: HostList,
-    known: Arc<KnownHosts>,
+    pub(crate) hosts: HostList,
+    pub(crate) known: Arc<KnownHosts>,
+    pub(crate) terminals: Registry,
+    pub(crate) preferences: JsonFile<Preferences>,
+    pub(crate) lifecycle: Lifecycle,
     secrets: Arc<SecretStore>,
     desktops: Mutex<HashMap<String, Desktop>>,
+    file_windows: Mutex<HashMap<String, file_window::FileWindow>>,
     // 钥匙串与主机列表的跨文件变更需要串行，但不在网络连接期间持锁。
-    editing: tokio::sync::Mutex<()>,
-    next_id: AtomicU64,
+    pub(crate) editing: tokio::sync::Mutex<()>,
+    pub(crate) next_id: AtomicU64,
 }
 
 impl App {
@@ -101,6 +114,10 @@ impl App {
             known: Arc::new(KnownHosts::new(dir.join("known_hosts.json"))),
             secrets: Arc::new(SecretStore::new(service)),
             desktops: Mutex::default(),
+            file_windows: Mutex::default(),
+            terminals: Registry::default(),
+            preferences: JsonFile::new(dir.join("terminal-preferences.json")),
+            lifecycle: Lifecycle::default(),
             editing: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
         })
@@ -111,27 +128,46 @@ impl App {
         let _ = self.session(label, |s| s.tunnel.cancel());
     }
 
+    pub fn drop_file_window(&self, label: &str) {
+        self.file_windows.lock().unwrap().remove(label);
+    }
+
     pub fn drop_desktop(&self, label: &str) {
         self.desktops.lock().unwrap().remove(label);
     }
 
-    pub fn has_desktops(&self) -> bool {
+    pub fn has_sessions(&self) -> bool {
         !self.desktops.lock().unwrap().is_empty()
+            || !self.terminals.is_empty()
+            || !self.file_windows.lock().unwrap().is_empty()
     }
 
     pub fn shut_down(&self) {
         self.desktops.lock().unwrap().clear();
+        self.terminals.clear();
+        self.file_windows.lock().unwrap().clear();
     }
 
-    pub fn active_transfers(&self, label: Option<&str>) -> usize {
-        self.desktops
+    pub fn activity(&self, label: Option<&str>) -> Activity {
+        let mut total = self.terminals.activity(label, None);
+        total.transfers += self
+            .file_windows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| label.is_none_or(|l| *key == l))
+            .map(|(_, w)| w.transfers())
+            .sum::<usize>();
+        total.transfers += self
+            .desktops
             .lock()
             .unwrap()
             .iter()
             .filter(|(key, _)| label.is_none_or(|id| id == *key))
             .filter_map(|(_, d)| d.session.as_ref())
-            .map(|s| s.transfers.active_count())
-            .sum()
+            .map(|s| s.files.transfers.active_count())
+            .sum::<usize>();
+        total
     }
 
     fn ensure_closed(&self, id: &str) -> Result<()> {
@@ -141,15 +177,22 @@ impl App {
             .unwrap()
             .values()
             .any(|d| d.host.id == id)
+            || self.terminals.contains_host(id)
+            || self
+                .file_windows
+                .lock()
+                .unwrap()
+                .values()
+                .any(|w| w.host.id == id)
         {
             return Err(AppError::other(
-                "请先关闭这台主机的桌面窗口，再修改连接信息、密码或删除主机。",
+                "请先关闭这台主机的会话窗口，再修改连接信息、密码或删除主机。",
             ));
         }
         Ok(())
     }
 
-    fn host(&self, id: &str) -> Result<Host> {
+    pub(crate) fn host(&self, id: &str) -> Result<Host> {
         self.hosts
             .get()?
             .into_iter()
@@ -171,76 +214,63 @@ impl App {
             .ok_or_else(|| AppError::other("连接已关闭"))
     }
 
-    fn files(&self, label: &str) -> Result<Arc<RemoteFiles>> {
-        self.session(label, |session| session.files.clone())
-    }
-
-    /// 读写钥匙串时系统可能弹窗，要放在允许阻塞的线程里。
-    async fn with_secrets<R: Send + 'static>(
+    fn with_files<R>(
         &self,
-        work: impl FnOnce(&SecretStore) -> Result<R> + Send + 'static,
+        label: &str,
+        tab_id: Option<&str>,
+        work: impl FnOnce(&FileContext) -> R,
     ) -> Result<R> {
-        let secrets = self.secrets.clone();
-        tokio::task::spawn_blocking(move || work(&secrets))
-            .await
-            .map_err(|error| AppError::other(error.to_string()))?
+        match tab_id {
+            Some(id) if label.starts_with("terminal-") => {
+                self.terminals.with_files(label, id, work)
+            }
+            None if label.starts_with("files-") => self.file_window(label, |w| {
+                w.context
+                    .as_ref()
+                    .map(work)
+                    .ok_or_else(|| AppError::other("文件会话尚未连接"))
+            }),
+            None if label.starts_with("desktop-") => self.session(label, |s| work(&s.files)),
+            _ => Err(AppError::other("文件会话与窗口或标签不匹配")),
+        }
     }
 
-    async fn save_secret(
+    async fn remote<R, F: std::future::Future<Output = Result<R>>>(
         &self,
-        window: &WebviewWindow,
-        field: SecretField,
-        value: String,
-    ) -> Result<()> {
-        let _edit = self.editing.lock().await;
-        let host_id = self.desktop(window.label(), |d| d.host.id.clone())?;
-        let id = host_id.clone();
-        let secrets = self
-            .with_secrets(move |store| {
-                store.update(&id, |secrets| set_secret(secrets, field, Some(value)))
-            })
-            .await?;
-        self.hosts.update(|hosts| {
-            if let Some(host) = hosts.iter_mut().find(|host| host.id == host_id) {
-                host.saved = saved(&secrets);
-            }
-            Ok(())
-        })?;
-        refresh_library(window.app_handle());
-        Ok(())
+        label: &str,
+        tab_id: Option<&str>,
+        work: impl FnOnce(Arc<RemoteFiles>) -> F,
+    ) -> Result<R> {
+        let (files, cancel, _task) =
+            self.lifecycle.admit(&Scope::session(label, tab_id), || {
+                self.with_files(label, tab_id, |f| {
+                    (
+                        f.remote.clone(),
+                        f.lifetime.clone(),
+                        self.lifecycle.tasks.token(),
+                    )
+                })
+            })?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AppError::canceled()),
+            result = work(files) => result,
+        }
     }
 }
 
 fn config_dir(_app: &AppHandle) -> tauri::Result<PathBuf> {
     #[cfg(all(feature = "e2e", target_os = "macos"))]
     {
-        return Ok(std::env::var_os("VNC_E2E_CONFIG")
+        Ok(std::env::var_os("VNC_E2E_CONFIG")
             .expect("测试需要独立目录")
-            .into());
+            .into())
     }
     #[cfg(not(all(feature = "e2e", target_os = "macos")))]
     _app.path().app_config_dir()
 }
 
-fn saved(secrets: &HostSecrets) -> SavedSecrets {
-    SavedSecrets {
-        ssh_password: secrets.ssh_password.is_some(),
-        passphrase: secrets.passphrase.is_some(),
-        vnc_password: secrets.vnc_password.is_some(),
-    }
-}
-
-fn set_secret(secrets: &mut HostSecrets, field: SecretField, value: Option<String>) {
-    // 空字符串等于没有保存。
-    let value = value.filter(|value| !value.is_empty());
-    match field {
-        SecretField::SshPassword => secrets.ssh_password = value,
-        SecretField::Passphrase => secrets.passphrase = value,
-        SecretField::VncPassword => secrets.vnc_password = value,
-    }
-}
-
-fn require_main(window: &WebviewWindow) -> Result<()> {
+pub(crate) fn require_main(window: &WebviewWindow) -> Result<()> {
     if window.label() != "main" {
         return Err(AppError::other("请在主窗口管理主机"));
     }
@@ -251,13 +281,20 @@ pub fn refresh_library(handle: &AppHandle) {
     let _ = handle.emit_to("main", "library-changed", ());
 }
 
-fn window_title(label: &str, host: &Host) -> String {
+pub(crate) fn window_title(label: &str, host: &Host) -> String {
     let name = if host.name.is_empty() {
         &host.address
     } else {
         &host.name
     };
-    format!("{} · #{}", name, label.trim_start_matches("desktop-"))
+    format!(
+        "{} · #{}",
+        name,
+        label
+            .trim_start_matches("desktop-")
+            .trim_start_matches("terminal-")
+            .trim_start_matches("files-")
+    )
 }
 
 #[tauri::command]
@@ -302,11 +339,35 @@ pub async fn library(
         .map(|(label, d)| WindowInfo {
             label: label.clone(),
             title: window_title(label, &d.host),
+            kind: "desktop",
+            tab_id: None,
+            state: "open",
+            transfers: d
+                .session
+                .as_ref()
+                .map_or(0, |s| s.files.transfers.active_count()),
         })
         .collect();
+    windows.extend(app.terminals.sessions());
+    windows.extend(
+        app.file_windows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(label, w)| WindowInfo {
+                label: label.clone(),
+                title: window_title(label, &w.host),
+                kind: "files",
+                tab_id: None,
+                state: w.state,
+                transfers: w.transfers(),
+            }),
+    );
     windows.sort_by_key(|w| {
         w.label
             .trim_start_matches("desktop-")
+            .trim_start_matches("terminal-")
+            .trim_start_matches("files-")
             .parse::<u64>()
             .unwrap_or_default()
     });
@@ -323,22 +384,27 @@ pub async fn open_desktop(
     require_main(&window)?;
     let handle = window.app_handle();
     let mut config = handle.config().app.windows[0].clone();
-    let label = format!("desktop-{}", app.next_id.fetch_add(1, Relaxed));
-    config.label = label.clone();
+    let label;
     {
         let _edit = app.editing.lock().await;
         let host = app.host(&host_id)?;
-        host.validate()?;
+        host.validate_desktop()?;
+        label = format!("desktop-{}", app.next_id.fetch_add(1, Relaxed));
+        config.label = label.clone();
         config.title = window_title(&label, &host);
-        app.desktops.lock().unwrap().insert(
-            label.clone(),
-            Desktop {
-                host,
-                login,
-                session: None,
-                lifetime: CancellationToken::new(),
-            },
-        );
+        app.lifecycle.admit(&Scope::Window(label.clone()), || {
+            app.desktops.lock().unwrap().insert(
+                label.clone(),
+                Desktop {
+                    host,
+                    login,
+                    pending_key: None,
+                    session: None,
+                    lifetime: CancellationToken::new(),
+                },
+            );
+            Ok(())
+        })?;
     }
     let result = WebviewWindowBuilder::from_config(handle, &config)
         .and_then(|builder| builder.focused(true).build());
@@ -368,11 +434,28 @@ pub async fn desktop_info(window: WebviewWindow, app: State<'_, App>) -> Result<
 }
 
 #[tauri::command]
-pub async fn focus_window(window: WebviewWindow, label: String) -> Result<()> {
+pub async fn focus_window(
+    window: WebviewWindow,
+    app: State<'_, App>,
+    label: String,
+    tab_id: Option<String>,
+) -> Result<()> {
+    let handle = window.app_handle();
     if label != "main" {
         require_main(&window)?;
+        if label.starts_with("terminal-") {
+            let id = tab_id.as_deref().ok_or_else(AppError::canceled)?;
+            crate::terminal::commands::activate(handle, &app, &label, id)?;
+        } else if tab_id.is_some()
+            || !(app.desktops.lock().unwrap().contains_key(&label)
+                || app.file_windows.lock().unwrap().contains_key(&label))
+        {
+            return Err(AppError::canceled());
+        }
+    } else if tab_id.is_some() {
+        return Err(AppError::canceled());
     }
-    crate::focus(window.app_handle(), &label).map_err(|e| AppError::other(e.to_string()))
+    crate::focus(handle, &label).map_err(|e| AppError::other(e.to_string()))
 }
 
 #[tauri::command]
@@ -401,74 +484,101 @@ pub async fn save_host(
 ) -> Result<Host> {
     require_main(&window)?;
     let _edit = app.editing.lock().await;
-    for text in [
-        &mut host.name,
-        &mut host.address,
-        &mut host.username,
-        &mut host.key_path,
-        &mut host.vnc_address,
-        &mut host.upload_dir,
-    ] {
-        *text = text.trim().to_owned();
-    }
-    if host.vnc_address.is_empty() {
-        host.vnc_address = "127.0.0.1".into();
-    }
-    host.validate()?;
-    if host.id.is_empty() {
-        host.id = new_id()?;
-    }
+    let old = app.previous_host(&host.id)?;
+    host.prepare_save(old.as_ref())?;
+    app.persist_host(host, old.as_ref(), secrets).await
+}
 
-    let existing = app.hosts.get()?.into_iter().find(|old| old.id == host.id);
-    let changed = existing.as_ref().is_some_and(|old| {
-        old.endpoint() != host.endpoint()
-            || old.username != host.username
-            || old.auth != host.auth
-            || old.key_path != host.key_path
-            || old.vnc_port != host.vnc_port
-            || old.vnc_address != host.vnc_address
-    });
-    host.saved = existing.map(|old| old.saved).unwrap_or_default();
-    let changes = [
-        (SecretField::SshPassword, secrets.ssh_password),
-        (SecretField::Passphrase, secrets.passphrase),
-        (SecretField::VncPassword, secrets.vnc_password),
-    ];
-    if changed || changes.iter().any(|(_, value)| value.is_some()) {
-        app.ensure_closed(&host.id)?;
-    }
-    // 没改密码就不碰钥匙串，免得只改个名字也弹授权窗口。
-    if changes.iter().any(|(_, value)| value.is_some())
-        || (changed
-            && (host.saved.ssh_password || host.saved.passphrase || host.saved.vnc_password))
-    {
-        let id = host.id.clone();
-        let stored = app
-            .with_secrets(move |store| {
-                store.update(&id, |secrets| {
-                    if changed {
-                        *secrets = HostSecrets::default();
-                    }
-                    for (field, value) in changes {
-                        if value.is_some() {
-                            set_secret(secrets, field, value);
-                        }
-                    }
-                })
-            })
-            .await?;
-        host.saved = saved(&stored);
-    }
+/// 纯 SSH 入口可以保存桌面开关，但不能修改桌面参数、清除密码或预存登录密码。
+#[tauri::command]
+pub async fn save_ssh_host(
+    window: WebviewWindow,
+    app: State<'_, App>,
+    host: SshHostInput,
+) -> Result<Host> {
+    require_main(&window)?;
+    app.save_ssh(host).await
+}
 
-    let result = host.clone();
-    app.hosts.update(|hosts| {
-        match hosts.iter_mut().find(|old| old.id == host.id) {
-            Some(old) => *old = host,
-            None => hosts.push(host),
+impl App {
+    fn previous_host(&self, id: &str) -> Result<Option<Host>> {
+        if id.is_empty() {
+            return Ok(None);
         }
-        Ok(())
-    })?;
-    Ok(result)
+        self.host(id).map(Some)
+    }
+
+    async fn save_ssh(&self, input: SshHostInput) -> Result<Host> {
+        let _edit = self.editing.lock().await;
+        let old = self.previous_host(&input.id)?;
+        let host = input.merge(old.as_ref())?;
+        // 连接身份变化时，既不能沿用旧桌面密码，也不能由纯 SSH 入口静默清除它。
+        if old
+            .as_ref()
+            .is_some_and(|h| h.saved.vnc_password && host.connection_changed(h))
+        {
+            return Err(AppError::other(
+                "连接信息已变更。请另建主机，或先点击“保存”确认清除原有密码。",
+            ));
+        }
+        self.persist_host(host, old.as_ref(), SecretChanges::default())
+            .await
+    }
+
+    /// 两个保存入口均持有 editing；标记只取自后端，不能由前端伪造。
+    async fn persist_host(
+        &self,
+        mut host: Host,
+        old: Option<&Host>,
+        changes: SecretChanges,
+    ) -> Result<Host> {
+        if old.is_none() {
+            host.id = new_id()?;
+        }
+        let changed = old.is_some_and(|h| host.connection_changed(h));
+        host.saved = old.map(|h| h.saved).unwrap_or_default();
+        if changed || changes.any() {
+            self.ensure_closed(&host.id)?;
+        }
+        if changes.any() || (changed && host.saved.any()) {
+            let id = host.id.clone();
+            host.saved = self
+                .with_secrets(move |store| {
+                    Ok(store
+                        .update(&id, |secrets| changes.apply(secrets, changed))?
+                        .saved())
+                })
+                .await?;
+        }
+        self.hosts.update(|hosts| {
+            match hosts.iter_mut().find(|old| old.id == host.id) {
+                Some(old) => *old = host.clone(),
+                None => hosts.push(host.clone()),
+            }
+            Ok(host)
+        })
+    }
+}
+
+impl SecretChanges {
+    fn any(&self) -> bool {
+        self.ssh_password.is_some() || self.passphrase.is_some() || self.vnc_password.is_some()
+    }
+
+    fn apply(self, secrets: &mut HostSecrets, changed: bool) {
+        if changed {
+            *secrets = HostSecrets::default();
+        }
+        for (field, value) in [
+            (SecretField::SshPassword, self.ssh_password),
+            (SecretField::Passphrase, self.passphrase),
+            (SecretField::VncPassword, self.vnc_password),
+        ] {
+            if let Some(value) = value {
+                secrets.set(field, value);
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -477,7 +587,7 @@ pub async fn delete_host(window: WebviewWindow, app: State<'_, App>, id: String)
     let _edit = app.editing.lock().await;
     app.ensure_closed(&id)?;
     let host = app.host(&id)?;
-    if host.saved.ssh_password || host.saved.passphrase || host.saved.vnc_password {
+    if host.saved.any() {
         let id = id.clone();
         app.with_secrets(move |store| {
             store.update(&id, |secrets| *secrets = HostSecrets::default())
@@ -501,29 +611,16 @@ pub async fn delete_host(window: WebviewWindow, app: State<'_, App>, id: String)
 
 /// 用户确认了指纹。
 #[tauri::command]
-pub async fn trust_host_key(window: WebviewWindow, app: State<'_, App>, key: String) -> Result<()> {
-    PublicKey::from_openssh(&key).map_err(|_| AppError::other("主机公钥格式不对"))?;
+pub async fn trust_host_key(
+    window: WebviewWindow,
+    app: State<'_, App>,
+    fingerprint: String,
+) -> Result<()> {
     let _edit = app.editing.lock().await;
-    let endpoint = app.desktop(window.label(), |d| d.host.endpoint())?;
-    app.known.update(|known| {
-        if known
-            .get(&endpoint)
-            .is_some_and(|previous| previous != &key)
-        {
-            return Err(AppError::other("主机指纹与已保存记录不一致，已拒绝更改"));
-        }
-        known.insert(endpoint, key);
-        Ok(())
-    })
-}
-
-/// 用户在连接时补填的密码。
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SecretInput {
-    field: SecretField,
-    value: String,
-    remember: bool,
+    let challenge = app
+        .desktop(window.label(), |d| d.pending_key.take())?
+        .ok_or_else(|| AppError::other("指纹确认已过期，请重新连接"))?;
+    challenge.confirm(&app.known, &fingerprint)
 }
 
 #[derive(Serialize)]
@@ -541,58 +638,59 @@ pub async fn connect(
     secret: Option<SecretInput>,
 ) -> Result<Connected> {
     let label = window.label();
-    let (host, lifetime, resumed) = app.desktop(label, |d| {
-        let resumed = d.session.as_ref().map(|session| {
-            session.tunnel.cancel();
-            session.secrets.clone()
-        });
-        (d.host.clone(), d.lifetime.clone(), resumed)
+    let (host, lifetime, resumed) = app.lifecycle.admit(&Scope::Window(label.into()), || {
+        app.desktop(label, |d| {
+            d.pending_key = None;
+            let resumed = d.session.as_ref().map(|session| {
+                session.tunnel.cancel();
+                session.credentials.clone()
+            });
+            (d.host.clone(), d.lifetime.clone(), resumed)
+        })
     })?;
-    let mut secrets = match resumed {
-        Some(secrets) => secrets,
-        None => {
-            let saved = app.host(&host.id)?.saved;
-            if saved.ssh_password || saved.passphrase || saved.vnc_password {
-                let id = host.id.clone();
-                app.with_secrets(move |store| store.get(&id)).await?
-            } else {
-                HostSecrets::default()
-            }
+    let new_input = secret.is_some();
+    let Authenticated {
+        handle,
+        credentials,
+        warning,
+    } = match app
+        .login_ssh(
+            window.app_handle(),
+            &host,
+            &lifetime,
+            Purpose::Screen,
+            resumed,
+            secret.as_ref(),
+        )
+        .await
+    {
+        Ok(login) => login,
+        Err(error) => {
+            app.desktop(label, |d| {
+                d.pending_key = HostKeyChallenge::from_failure(&host, &error)
+            })?;
+            return Err(error);
         }
-    };
-    if let Some(input) = &secret {
-        set_secret(&mut secrets, input.field, Some(input.value.clone()));
-    }
-    let ssh = tokio::select! {
-        _ = lifetime.cancelled() => return Err(AppError::canceled()),
-        result = ssh::connect(&host, &secrets, &app.known, Purpose::Screen) => result?,
-    };
-    let warning = if let Some(input) = secret.as_ref().filter(|i| i.remember) {
-        app.save_secret(&window, input.field, input.value.clone())
-            .await
-            .err()
-            .map(|e| format!("未记住登录信息：{}", e.message))
-    } else {
-        None
     };
     let tunnel = lifetime.child_token();
     let ws_url = tokio::select! {
         _ = lifetime.cancelled() => return Err(AppError::canceled()),
-        result = tunnel::open(ssh,&host,tunnel.clone()) => result?,
+        result = tunnel::open(handle, &host, tunnel.clone()) => result?,
     };
     app.desktop(label, |d| {
-        let new_files = || Arc::new(RemoteFiles::new(host, secrets.clone(), app.known.clone()));
         if let Some(session) = &mut d.session {
             session.tunnel = tunnel;
-            if secret.is_some() {
-                session.files = new_files();
-                session.secrets = secrets;
+            if new_input {
+                session
+                    .files
+                    .reauthenticate(host, credentials.clone(), app.known.clone());
+                session.credentials = credentials;
             }
         } else {
             d.session = Some(Session {
-                files: new_files(),
-                secrets,
-                transfers: Arc::default(),
+                files: FileContext::new(host, credentials.clone(), app.known.clone()),
+                credentials,
+                vnc_password: None,
                 tunnel,
             });
         }
@@ -606,9 +704,18 @@ pub async fn connection_password(
     app: State<'_, App>,
     window: WebviewWindow,
 ) -> Result<Option<String>> {
-    app.session(window.label(), |session| {
-        session.secrets.vnc_password.clone()
-    })
+    let password = app.session(window.label(), |session| session.vnc_password.clone())?;
+    if password.is_some() {
+        return Ok(password);
+    }
+    let (id, lifetime) =
+        app.desktop(window.label(), |d| (d.host.id.clone(), d.lifetime.clone()))?;
+    let _edit = app.editing.lock().await;
+    if lifetime.is_cancelled() || !app.host(&id)?.saved.vnc_password {
+        return Ok(None);
+    }
+    app.with_secrets(move |store| Ok(store.get(&id)?.vnc_password))
+        .await
 }
 
 /// VNC 登录成功后调用，重连时继续使用；勾选了记住才写入钥匙串。
@@ -620,33 +727,54 @@ pub async fn save_connection_password(
     remember: bool,
 ) -> Result<()> {
     app.session(window.label(), |session| {
-        session.secrets.vnc_password = Some(password.clone());
+        session.vnc_password = Some(password.clone());
     })?;
     if remember {
-        app.save_secret(&window, SecretField::VncPassword, password)
-            .await?;
+        let (host, lifetime) =
+            app.desktop(window.label(), |d| (d.host.clone(), d.lifetime.clone()))?;
+        app.save_secret(
+            window.app_handle(),
+            &host,
+            &lifetime,
+            SecretField::VncPassword,
+            password,
+        )
+        .await?;
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn remote_places(app: State<'_, App>, window: WebviewWindow) -> Result<Places> {
-    app.files(window.label())?.places().await
+pub async fn remote_places(
+    app: State<'_, App>,
+    window: WebviewWindow,
+    tab_id: Option<String>,
+) -> Result<Places> {
+    let terminal = tab_id.is_some() || window.label().starts_with("files-");
+    app.remote(window.label(), tab_id.as_deref(), |files| async move {
+        files.places(terminal).await
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn list_remote_dir(
     app: State<'_, App>,
     window: WebviewWindow,
+    tab_id: Option<String>,
     path: String,
 ) -> Result<Listing> {
-    app.files(window.label())?.list(&path).await
+    app.remote(window.label(), tab_id.as_deref(), |files| async move {
+        files.list(&path).await
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn create_remote_dir(
     app: State<'_, App>,
     window: WebviewWindow,
+    tab_id: Option<String>,
     parent: String,
     name: String,
 ) -> Result<()> {
@@ -654,12 +782,15 @@ pub async fn create_remote_dir(
     if !is_safe_name(name) {
         return Err(AppError::other("文件夹名称不能为空，也不能包含 /"));
     }
-    let connection = app.files(window.label())?.connection().await?;
-    let path = join(&parent, name);
-    if connection.exists(&path).await? {
-        return Err(AppError::other(format!("“{name}”已经存在")));
-    }
-    connection.ensure_dir(&path).await
+    app.remote(window.label(), tab_id.as_deref(), |files| async move {
+        let connection = files.connection().await?;
+        let path = join(&parent, name);
+        if connection.exists(&path).await? {
+            return Err(AppError::other(format!("“{name}”已经存在")));
+        }
+        connection.ensure_dir(&path).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -679,33 +810,59 @@ pub async fn downloads_dir(handle: AppHandle) -> Result<String> {
 pub async fn find_conflicts(
     app: State<'_, App>,
     window: WebviewWindow,
+    tab_id: Option<String>,
     direction: Direction,
     sources: Vec<String>,
     target_dir: String,
 ) -> Result<Vec<Conflict>> {
-    let files = app.files(window.label())?;
-    transfer::conflicts(&files, direction, &sources, &target_dir).await
+    app.remote(window.label(), tab_id.as_deref(), |files| async move {
+        transfer::conflicts(&files, direction, &sources, &target_dir).await
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn start_transfer(
     app: State<'_, App>,
     window: WebviewWindow,
+    tab_id: Option<String>,
     job: Job,
     on_progress: Channel<Progress>,
 ) -> Result<u64> {
-    app.session(window.label(), |session| {
-        session
-            .transfers
-            .start(session.files.clone(), job, move |progress| {
-                let _ = on_progress.send(progress);
-            })
-    })?
+    let handle = window.app_handle().clone();
+    let owner = tab_id.as_deref();
+    let progress_tab = tab_id.clone();
+    app.lifecycle
+        .admit(&Scope::session(window.label(), owner), || {
+            app.with_files(window.label(), owner, |files| {
+                let task = app.lifecycle.tasks.token();
+                let lifetime = files.lifetime.clone();
+                files
+                    .transfers
+                    .start(files.remote.clone(), job, move |mut progress| {
+                        let _keep_alive = &task;
+                        if !matches!(progress.state, transfer::State::Running) {
+                            refresh_library(&handle);
+                        }
+                        if !lifetime.is_cancelled() {
+                            progress.tab_id.clone_from(&progress_tab);
+                            let _ = on_progress.send(progress);
+                        }
+                    })
+            })?
+        })
 }
 
 #[tauri::command]
-pub async fn cancel_transfer(app: State<'_, App>, window: WebviewWindow, id: u64) -> Result<()> {
-    app.session(window.label(), |session| session.transfers.cancel(id))
+pub async fn cancel_transfer(
+    app: State<'_, App>,
+    window: WebviewWindow,
+    tab_id: Option<String>,
+    id: u64,
+) -> Result<()> {
+    app.with_files(window.label(), tab_id.as_deref(), |files| {
+        files.transfers.cancel(id)
+    })
 }
 
 /// 在本机文件管理器中选中已下载的文件。

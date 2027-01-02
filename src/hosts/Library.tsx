@@ -7,6 +7,7 @@ import {
   labels,
   message,
   modes,
+  sessionStates,
   title,
   type Host,
   type LoginInput,
@@ -25,6 +26,7 @@ const empty = (): Host => ({
   port: 22,
   auth: 'password',
   keyPath: '',
+  vncEnabled: true,
   vncAddress: '127.0.0.1',
   vncPort: 5901,
   viewMode: 'fit',
@@ -46,7 +48,8 @@ export function Library(props: Props) {
   const form = useRef<HTMLFormElement>(null);
   const connectHost = (h: Host) => {
     if (selected?.id === h.id && form.current) form.current.requestSubmit();
-    else void start(h);
+    else if (h.vncEnabled) void start(h);
+    else void call('open_terminal', { hostId: h.id }).catch((e) => props.notify(message(e)));
   };
   const [query, search] = useState('');
   const visible = hosts.filter((h) =>
@@ -89,7 +92,7 @@ export function Library(props: Props) {
                 }
               }}
             >
-              <Icon name="monitor" size={22} />
+              <Icon name={h.vncEnabled ? 'monitor' : 'terminal'} size={22} />
               <span>
                 <b>{title(h)}</b>
                 <small>
@@ -109,17 +112,21 @@ export function Library(props: Props) {
         <ZoneCodePoster notify={props.notify} />
         {windows.length > 0 && (
           <section className="open-windows">
-            <h3>已打开的桌面 · {windows.length}</h3>
+            <h3>已打开的会话 · {windows.length}</h3>
             {windows.map((w) => (
               <button
                 type="button"
                 className="plain"
-                key={w.label}
-                title={w.title}
-                onClick={() => void call('focus_window', { label: w.label })}
+                key={w.tabId ?? w.label}
+                data-kind={w.kind} data-tab-id={w.tabId ?? undefined}
+                title={`${w.kind === 'terminal' ? '终端' : w.kind === 'files' ? '文件' : '桌面'} · ${w.title}`}
+                onClick={() => void call('focus_window', { label: w.label, tabId: w.tabId })
+                  .catch((e) => props.notify(message(e)))}
               >
-                <Icon name="monitor" size={16} />
+                <Icon name={w.kind === 'terminal' ? 'terminal' : w.kind === 'files' ? 'folder' : 'monitor'} size={16} />
                 <span>{w.title}</span>
+                {w.kind !== 'desktop' && <small>{sessionStates[w.state]}</small>}
+                {w.transfers > 0 && <small title="未完成传输">↑↓ {w.transfers}</small>}
                 <Icon name="arrow" size={14} />
               </button>
             ))}
@@ -168,6 +175,7 @@ function Editor({
   const [busy, wait] = useState(false);
   const [error, fail] = useState('');
   const [remove, confirm] = useState(false);
+  const [discard, askDiscard] = useState<'terminal' | 'files'>();
   const [forget, clear] = useState(false);
   const [remember, setRemember] = useState(true);
   const [saved, mark] = useState(false);
@@ -192,11 +200,10 @@ function Editor({
     />
   );
   const hasSecret = selected && Object.values(selected.saved).some(Boolean);
-  const changed =
-    selected &&
-    (['address', 'port', 'username', 'auth', 'keyPath', 'vncPort'] as const).some(
-      (k) => host[k] !== selected[k],
-    );
+  const changed = selected && (
+    (['address', 'port', 'username', 'auth', 'keyPath'] as const).some((k) => host[k] !== selected[k]) ||
+    (host.vncEnabled && host.vncPort !== selected.vncPort)
+  );
   const password = (field: Secret) => {
     const stored = selected?.saved[field] && !changed && !forget;
     return (
@@ -219,7 +226,7 @@ function Editor({
       </label>
     );
   };
-  const save = async (connect: boolean, editor: HTMLFormElement) => {
+  const save = async (action: 'save' | 'desktop' | 'terminal' | 'files', editor: HTMLFormElement, discardDesktop = false) => {
     if (busy) return;
     // Read only the visible fields, before disabling the form. An empty field is not a deletion.
     const data = new FormData(editor);
@@ -227,6 +234,17 @@ function Editor({
     for (const field of Object.keys(labels) as Secret[]) {
       const value = data.get(field);
       if (typeof value === 'string' && value.length > 0) values[field] = value;
+    }
+    const sshOnly = action === 'terminal' || action === 'files';
+    if (sshOnly && forget) {
+      fail('请先保存清除密码的操作，或取消勾选后再打开会话。');
+      return;
+    }
+    const original = selected ?? empty();
+    if (sshOnly && host.vncEnabled && !discardDesktop && (values.vncPassword ||
+        (['vncPort', 'viewMode', 'uploadDir'] as const).some((key) => host[key] !== original[key]))) {
+      askDiscard(action);
+      return;
     }
     const persist = remember && !forget;
     wait(true);
@@ -237,8 +255,12 @@ function Editor({
           ? { sshPassword: '', passphrase: '', vncPassword: '' }
           : {};
       // Only explicit Save writes without a login. Connect stores each password after authentication.
-      if (!connect && persist) Object.assign(secrets, values);
-      const next = await call<Host>('save_host', { host, secrets });
+      if (action === 'save' && persist) Object.assign(secrets, values);
+      const { id, name, address, port, username, auth, keyPath, vncEnabled } = host;
+      const ssh = { id, name, address, port, username, auth, keyPath, vncEnabled };
+      const next = sshOnly
+        ? await call<Host>('save_ssh_host', { host: ssh })
+        : await call<Host>('save_host', { host: vncEnabled ? host : { ...original, ...ssh }, secrets });
       await refresh(next.id);
       set(next);
       clear(false);
@@ -246,7 +268,11 @@ function Editor({
       editor.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach((input) => {
         input.value = '';
       });
-      if (connect) await start(next, { values, remember: persist });
+      if (action === 'desktop') await start(next, { values, remember: persist });
+      if (sshOnly) {
+        const value = auth === 'key' ? values.passphrase : auth === 'password' ? values.sshPassword : undefined;
+        await call(action === 'files' ? 'open_files' : 'open_terminal', { hostId: next.id, login: { value, remember: persist } });
+      }
     } catch (e) {
       fail(message(e));
     } finally {
@@ -265,23 +291,26 @@ function Editor({
       wait(false);
     }
   };
+  const primary = host.vncEnabled ? 'desktop' : 'terminal';
   return (
     <form
       ref={form}
       className="editor"
       onSubmit={(e) => {
         e.preventDefault();
-        void save((e.nativeEvent as SubmitEvent).submitter?.id !== 'save', e.currentTarget);
+        const action = (e.nativeEvent as SubmitEvent).submitter?.id;
+        void save(action === 'save' || action === 'terminal' || action === 'files' ? action : primary, e.currentTarget);
       }}
     >
       <div className="hero">
         <div className="app-icon">
-          <Icon name="monitor" size={39} />
-          <Icon name="up" size={16} />
+          {host.vncEnabled ? <><Icon name="monitor" size={39} /><Icon name="up" size={16} /></> : <Icon name="terminal" size={38} />}
         </div>
         <div>
-          <h1>{selected ? title(selected) : hosts.length ? '添加主机' : '连接远程桌面'}</h1>
-          <p>{selected ? '双击左侧主机，在新窗口连接' : '通过 SSH 连接 Linux 桌面并传输文件'}</p>
+          <h1>{selected ? title(selected) : hosts.length ? '添加主机' : '连接远程主机'}</h1>
+          <p>{selected
+            ? `双击左侧主机，在新窗口打开${host.vncEnabled ? '远程桌面' : '终端'}`
+            : host.vncEnabled ? '通过 SSH 打开终端、文件或远程桌面' : '通过 SSH 打开终端或传输文件'}</p>
         </div>
       </div>
       <fieldset disabled={busy}>
@@ -340,9 +369,24 @@ function Editor({
           {host.auth === 'key' && password('passphrase')}
         </div>
       </fieldset>
-      <fieldset disabled={busy}>
-        <legend>远程桌面</legend>
-        <div className="group">
+      <fieldset disabled={busy || !host.vncEnabled}>
+        <legend className="vnc-heading">
+          <label>
+            VNC 远程桌面
+            <input
+              type="checkbox"
+              role="switch"
+              aria-controls="vnc-settings"
+              disabled={busy}
+              checked={host.vncEnabled}
+              onChange={(e) => {
+                update({ vncEnabled: e.target.checked });
+                fail('');
+              }}
+            />
+          </label>
+        </legend>
+        <div className="group" id="vnc-settings" hidden={!host.vncEnabled}>
           <div className="split">
             <label>
               VNC 地址
@@ -422,14 +466,36 @@ function Editor({
           </button>
         )}
         <span className="grow" />
-        <button type="submit" className="primary" disabled={busy}>
-          {host.id ? '连接' : '保存并连接'}
+        <button id={primary} type="submit" className="primary" disabled={busy}>
+          {host.vncEnabled
+            ? (host.id ? '桌面连接' : '保存并连接桌面')
+            : (host.id ? '终端' : '保存并打开终端')}
           <Icon name="arrow" size={15} />
         </button>
         <button id="save" type="submit" disabled={busy || saved}>
           {saved ? '已保存' : !remember || forget ? '仅保存配置' : '保存'}
         </button>
+        <button id="files" type="submit" formNoValidate disabled={busy} title="只连接 SFTP，不启动 Shell">
+          <Icon name="folder" size={15} /> 文件
+        </button>
+        {host.vncEnabled && (
+          <button id="terminal" type="submit" formNoValidate disabled={busy}>
+            {host.id ? '终端' : '保存并打开终端'}
+          </button>
+        )}
       </div>
+      {discard && (
+        <Modal title="桌面设置尚未保存" cancel={() => askDiscard(undefined)}>
+          <p>{discard === 'files' ? '文件入口' : '终端'}会保存 SSH 配置和远程桌面开关。继续将放弃本次桌面参数修改和 VNC 密码输入，已保存的桌面参数不会更改。</p>
+          <div className="actions">
+            <button type="button" onClick={() => askDiscard(undefined)}>返回编辑</button>
+            <button type="button" className="primary" onClick={() => {
+              askDiscard(undefined);
+              if (form.current) void save(discard, form.current, true);
+            }}>放弃桌面修改并打开</button>
+          </div>
+        </Modal>
+      )}
       {remove && (
         <Modal title="删除主机？" cancel={() => confirm(false)}>
           <p>将移除“{title(host)}”和保存的密码。不会删除远端文件。</p>
