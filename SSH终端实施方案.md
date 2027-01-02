@@ -2,7 +2,7 @@
 
 > 基线：[v0.3.2](https://github.com/liliangshan/vnc-client/releases/tag/v0.3.2) · 目标版本：v0.4.0 · 平台：Windows 10/11 x64、macOS 13+ Apple 芯片
 >
-> 状态：T1–T5 功能已实现；T6 本地 P0 自动化和候选包核对见 §8.2.6；T7 可选 P1 功能和独立验收见 §8.2.7。Windows 原生构建、双平台人工交互、睡眠唤醒及云端分支构建仍待验证，尚未发布。
+> 状态：T1–T7 已实现；本机自动化记录见 §8.2，Windows x64 和 macOS arm64 [云端分支构建](https://github.com/liliangshan/vnc-client/actions/runs/53314577818) 均通过。构建及单测不代表双平台人工交互、安装卸载或睡眠唤醒已验证。版本说明见 [CHANGELOG](CHANGELOG.md)。
 
 ## 1. 要交付什么
 
@@ -405,10 +405,11 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D w
 - [x] macOS arm64 原生构建、锁定单测和 Windows x64 交叉构建通过。详见 §8.2.6。
 - [x] 双桌面和纯 SSH 隔离测试通过，验证 30 分钟空闲保活、容器硬断连及无响应、重连不重放输入。
 - [x] 同步 README、依赖锁文件、许可证、NOTICE 与发行说明，核对本地候选包及新增依赖许可。
-- [ ] Windows 原生 MSVC 构建、单测、NSIS 安装与卸载、免安装版启动和最终制品检查；记录系统版本和验收结果。
+- [x] [分支构建 #53314577818](https://github.com/liliangshan/vnc-client/actions/runs/53314577818)：Windows x64 MSVC 和 macOS arm64 原生构建、严格检查及各 35 项 Rust 单测通过。Windows 生成 NSIS 安装包及免安装包，macOS 验证签名与架构后归档；这次构建未发布。
+- [ ] Windows 实机验证 NSIS 安装与卸载、免安装版启动；记录系统版本和验收结果。
 - [ ] 在授权的实机环境验证睡眠唤醒和物理断网恢复，核对重连不重放输入。
 - [ ] macOS 和 Windows 各用一套干净测试配置人工覆盖中文输入法、剪贴板、系统菜单、拖放、窗口关闭和多标签。记录失败项，不用构建成功代替实际操作结果。
-- [ ] 先使用 [GitHub Actions 工作流](.github/workflows/release.yml) 的分支手动构建验证。经维护者确认发布后，再统一版本号并推送 `v0.4.0` 标签，检查 Windows 安装版、免安装版、macOS arm64 和 `SHA256SUMS.txt`。
+- [x] 已通过 [GitHub Actions 工作流](.github/workflows/release.yml) 的分支手动构建验证，统一版本号为 `0.4.0`。正式产物由 `v0.4.0` 标签触发重新构建，以 [Release](https://github.com/liliangshan/vnc-client/releases/tag/v0.4.0) 的 Windows 安装版、免安装版、macOS arm64 和 `SHA256SUMS.txt` 为准。
 
 ## 9. 回退与完成定义
 

@@ -2,7 +2,7 @@
 
 在 Mac 或 Windows 上连接 Linux。需要图形界面时用 SSH 隧道访问 VNC 桌面；只需要命令行时可打开独立的多标签 SSH 终端。两种窗口都能按需使用 SFTP 上传、下载文件夹。只想传文件时，在主机页直接点击「文件」，不必先打开桌面或命令行。
 
-> **版本提示**：SSH 终端、终端查找与外观设置、独立文件窗口均为当前源码中的未发布功能，旧版 v0.3.2 安装包不含这些入口。下载时请以对应 Release 说明为准。见 [发行说明草案](CHANGELOG.md) 和 [验收记录](SSH终端实施方案.md)。
+> **[v0.4.0](https://github.com/liliangshan/vnc-client/releases/tag/v0.4.0)** 新增多标签 SSH 终端、终端查找与外观设置、独立 SFTP 文件窗口，以及按主机开关 VNC 远程桌面的选项。见 [发行说明](CHANGELOG.md) 和 [验收记录](SSH终端实施方案.md)。
 
 [下载安装包](https://github.com/liliangshan/vnc-client/releases/latest) · [GitHub 仓库](https://github.com/liliangshan/vnc-client) · [反馈问题](https://github.com/liliangshan/vnc-client/issues) · [MIT 许可](LICENSE)
 
